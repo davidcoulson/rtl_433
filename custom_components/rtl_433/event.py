@@ -1,10 +1,10 @@
-"""Event platform for the rtl_433 hub config entry.
+"""Event platform for the rtl_433 receiver config entry.
 
-``async_setup_entry`` runs once for the hub config entry and delegates to the
-shared :func:`~custom_components.rtl_433.entity.async_setup_hub_platform`
-helper, which resolves the hub coordinator, builds a :class:`Rtl433Event` for
+``async_setup_entry`` runs once for the receiver config entry and delegates to the
+shared :func:`~custom_components.rtl_433.entity.async_setup_receiver_platform`
+helper, which resolves the receiver coordinator, builds a :class:`Rtl433Event` for
 every device's observed mapped fields whose descriptor ``platform == "event"``,
-adds new devices/fields at runtime, and keeps the hub's devices map current.
+adds new devices/fields at runtime, and keeps the receiver's devices map current.
 
 Each :class:`Rtl433Event` fires a Home Assistant event once per genuine
 transmission, with the field value resolved to an ``event_type`` and no extra
@@ -19,7 +19,7 @@ always advertises ``DoorbellEventType.RING`` to satisfy Home Assistant's
 doorbell standard.
 
 Availability is the shared :class:`~custom_components.rtl_433.entity.Rtl433Entity`
-gate, unmodified: the hub connection *and* the per-device silence timeout. That
+gate, unmodified: the receiver connection *and* the per-device silence timeout. That
 matches what zigbee2mqtt publishes for its own event entities (their discovery
 payload carries both the bridge-state and the per-device availability topics,
 ``availability_mode: all``) and what core integrations do (Shelly's event
@@ -46,7 +46,7 @@ from homeassistant.util import dt as dt_util
 from .const import CONF_DEVICES, DEVICE_EVENT_TYPES, LOGGER
 from .entity import (
     Rtl433Entity,
-    async_setup_hub_platform,
+    async_setup_receiver_platform,
     async_upsert_event_types,
     resolve_event_type,
 )
@@ -79,13 +79,13 @@ class Rtl433Event(Rtl433Entity, EventEntity):
     def __init__(
         self,
         coordinator: Rtl433Coordinator,
-        hub_entry_id: str,
+        receiver_entry_id: str,
         device_key: str,
         model: str,
         descriptor: FieldDescriptor,
     ) -> None:
         """Initialize event-specific description fields from persisted state."""
-        super().__init__(coordinator, hub_entry_id, device_key, model, descriptor)
+        super().__init__(coordinator, receiver_entry_id, device_key, model, descriptor)
         # ``EventEntity.device_class`` accepts the plain string from the
         # descriptor (an ``EventDeviceClass`` member value or ``None``).
         self._attr_device_class = descriptor.device_class
@@ -116,6 +116,16 @@ class Rtl433Event(Rtl433Entity, EventEntity):
         ):
             seed.insert(0, DoorbellEventType.RING)
         self._attr_event_types = seed
+        self._creating_frame: NormalizedEvent | None = None
+
+    def note_creating_frame(self, event: NormalizedEvent) -> None:
+        """Keep the live press that created this entity, to fire once added.
+
+        A replay is not kept: a press from before the entity existed must not
+        fire late.
+        """
+        if not event.is_replay and not event.is_repaint:
+            self._creating_frame = event
 
     async def async_added_to_hass(self) -> None:
         """Subscribe to updates and persist the declared ``event_map`` types.
@@ -127,6 +137,14 @@ class Rtl433Event(Rtl433Entity, EventEntity):
         writes when the stored set grows), so re-adding is a no-op.
         """
         await super().async_added_to_hass()
+
+        if (frame := self._creating_frame) is not None:
+            self._creating_frame = None
+            # Deferred to the next loop iteration, after Home Assistant writes the
+            # entity's initial ``unknown`` state, so the press is a state *change*
+            # like any other rather than the state the entity was added with.
+            handle = self.hass.loop.call_soon(self._handle_dispatch, frame)
+            self.async_on_remove(handle.cancel)
 
         declared = list(dict.fromkeys((self._descriptor.event_map or {}).values()))
         if declared:
@@ -232,6 +250,10 @@ class Rtl433Event(Rtl433Entity, EventEntity):
         """No-op: HA's ``EventEntity.async_internal_added_to_hass`` restores the
         last displayed event; there is no steady measurement state to restore."""
 
+    def _accepts_replay(self) -> bool:
+        """Refuse replays: a press has no value to hold, only a moment to fire."""
+        return False
+
     def _apply_value(self, raw_value: Any) -> None:
         """No-op: ``Rtl433Event`` overrides ``_handle_dispatch`` and never calls
         this."""
@@ -242,7 +264,7 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up rtl_433 event entities for every device under the hub entry."""
-    await async_setup_hub_platform(
+    """Set up rtl_433 event entities for every device under the receiver entry."""
+    await async_setup_receiver_platform(
         hass, entry, async_add_entities, PLATFORM, Rtl433Event
     )

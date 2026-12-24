@@ -95,12 +95,12 @@ def _pending(
     )
 
 
-async def _setup_hub(hass: HomeAssistant, hub_entry_builder, devices):
-    hub = hub_entry_builder(availability_timeout=600, devices=devices)
-    hub.add_to_hass(hass)
-    assert await hass.config_entries.async_setup(hub.entry_id)
+async def _setup_receiver(hass: HomeAssistant, receiver_entry_builder, devices):
+    receiver = receiver_entry_builder(availability_timeout=600, devices=devices)
+    receiver.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(receiver.entry_id)
     await hass.async_block_till_done()
-    return hub, hass.data[DOMAIN][hub.entry_id]
+    return receiver, hass.data[DOMAIN][receiver.entry_id]
 
 
 def _quiet(
@@ -112,7 +112,7 @@ def _quiet(
     humidity=None,
 ):
     """Leave ``key`` last heard ``minutes`` before NOW, with those readings."""
-    coordinator.last_seen[key] = coordinator.heard[key] = NOW - timedelta(
+    coordinator.last_seen[key] = coordinator.received[key] = NOW - timedelta(
         minutes=minutes
     )
     coordinator.devices[key] = _event(key, temperature, humidity)
@@ -121,13 +121,15 @@ def _quiet(
 # --------------------------------------------------------------------------- #
 # The matcher: every clue has to agree, and the pairing has to be unique.     #
 # --------------------------------------------------------------------------- #
-async def test_a_battery_swap_is_recognised(hass, hub_entry_builder, no_socket):
+async def test_a_battery_swap_is_recognised(hass, receiver_entry_builder, no_socket):
     """Quiet device + one same-kind candidate heard twice, similar reading."""
-    hub, coordinator = await _setup_hub(hass, hub_entry_builder, {OLD_KEY: OLD_RECORD})
+    receiver, coordinator = await _setup_receiver(
+        hass, receiver_entry_builder, {OLD_KEY: OLD_RECORD}
+    )
     _quiet(coordinator)
     coordinator.pending[NEW_KEY] = _pending(NEW_KEY)
 
-    changes = find_id_changes(hub, coordinator, NOW)
+    changes = find_id_changes(receiver, coordinator, NOW)
 
     assert [(c.old_key, c.new_key) for c in changes] == [(OLD_KEY, NEW_KEY)]
     assert changes[0].old_temperature == pytest.approx(2.0)
@@ -139,36 +141,42 @@ async def test_a_battery_swap_is_recognised(hass, hub_entry_builder, no_socket):
 
 
 async def test_not_while_the_old_device_is_still_talking(
-    hass, hub_entry_builder, no_socket
+    hass, receiver_entry_builder, no_socket
 ):
     """Heard within ``SILENCE``: the sensor has not actually gone anywhere."""
-    hub, coordinator = await _setup_hub(hass, hub_entry_builder, {OLD_KEY: OLD_RECORD})
+    receiver, coordinator = await _setup_receiver(
+        hass, receiver_entry_builder, {OLD_KEY: OLD_RECORD}
+    )
     _quiet(coordinator, minutes=SILENCE.total_seconds() / 60 - 1)
     coordinator.pending[NEW_KEY] = _pending(NEW_KEY)
 
-    assert find_id_changes(hub, coordinator, NOW) == []
+    assert find_id_changes(receiver, coordinator, NOW) == []
 
 
 async def test_not_when_the_old_device_was_heard_after_the_candidate_appeared(
-    hass, hub_entry_builder, no_socket
+    hass, receiver_entry_builder, no_socket
 ):
     """Both transmitting at once means two devices, e.g. a neighbour's."""
-    hub, coordinator = await _setup_hub(hass, hub_entry_builder, {OLD_KEY: OLD_RECORD})
+    receiver, coordinator = await _setup_receiver(
+        hass, receiver_entry_builder, {OLD_KEY: OLD_RECORD}
+    )
     _quiet(coordinator, minutes=15)
     coordinator.pending[NEW_KEY] = _pending(
         NEW_KEY, first_seen=NOW - timedelta(minutes=30)
     )
 
-    assert find_id_changes(hub, coordinator, NOW) == []
+    assert find_id_changes(receiver, coordinator, NOW) == []
 
 
-async def test_not_for_a_candidate_heard_once(hass, hub_entry_builder, no_socket):
+async def test_not_for_a_candidate_heard_once(hass, receiver_entry_builder, no_socket):
     """A single sighting is as often a bad decode as a device."""
-    hub, coordinator = await _setup_hub(hass, hub_entry_builder, {OLD_KEY: OLD_RECORD})
+    receiver, coordinator = await _setup_receiver(
+        hass, receiver_entry_builder, {OLD_KEY: OLD_RECORD}
+    )
     _quiet(coordinator)
     coordinator.pending[NEW_KEY] = _pending(NEW_KEY, count=MIN_SIGHTINGS - 1)
 
-    assert find_id_changes(hub, coordinator, NOW) == []
+    assert find_id_changes(receiver, coordinator, NOW) == []
 
 
 @pytest.mark.parametrize(
@@ -180,81 +188,95 @@ async def test_not_for_a_candidate_heard_once(hass, hub_entry_builder, no_socket
     ],
 )
 async def test_not_across_channels_or_subtypes(
-    hass, hub_entry_builder, no_socket, new_key
+    hass, receiver_entry_builder, no_socket, new_key
 ):
     """Only the id changes on a battery swap; everything else must match."""
-    hub, coordinator = await _setup_hub(hass, hub_entry_builder, {OLD_KEY: OLD_RECORD})
+    receiver, coordinator = await _setup_receiver(
+        hass, receiver_entry_builder, {OLD_KEY: OLD_RECORD}
+    )
     _quiet(coordinator)
     coordinator.pending[new_key] = _pending(new_key)
 
-    assert find_id_changes(hub, coordinator, NOW) == []
+    assert find_id_changes(receiver, coordinator, NOW) == []
 
 
-async def test_not_across_models(hass, hub_entry_builder, no_socket):
+async def test_not_across_models(hass, receiver_entry_builder, no_socket):
     """A different model is a different device, whatever its channel."""
-    hub, coordinator = await _setup_hub(hass, hub_entry_builder, {OLD_KEY: OLD_RECORD})
+    receiver, coordinator = await _setup_receiver(
+        hass, receiver_entry_builder, {OLD_KEY: OLD_RECORD}
+    )
     _quiet(coordinator)
     other = "Acurite-Tower-203-ch1"
     coordinator.pending[other] = _pending(other, model="Acurite-Tower")
 
-    assert find_id_changes(hub, coordinator, NOW) == []
+    assert find_id_changes(receiver, coordinator, NOW) == []
 
 
-async def test_not_when_the_readings_disagree(hass, hub_entry_builder, no_socket):
+async def test_not_when_the_readings_disagree(hass, receiver_entry_builder, no_socket):
     """A fridge probe does not come back reading like an outdoor sensor."""
-    hub, coordinator = await _setup_hub(hass, hub_entry_builder, {OLD_KEY: OLD_RECORD})
+    receiver, coordinator = await _setup_receiver(
+        hass, receiver_entry_builder, {OLD_KEY: OLD_RECORD}
+    )
     _quiet(coordinator, temperature=2.0)
     coordinator.pending[NEW_KEY] = _pending(
         NEW_KEY, temperature=2.0 + TEMPERATURE_TOLERANCE_C + 1
     )
 
-    assert find_id_changes(hub, coordinator, NOW) == []
+    assert find_id_changes(receiver, coordinator, NOW) == []
 
 
 async def test_a_missing_reading_does_not_block_the_match(
-    hass, hub_entry_builder, no_socket
+    hass, receiver_entry_builder, no_socket
 ):
     """Temperature is a check only when both sides report one."""
-    hub, coordinator = await _setup_hub(hass, hub_entry_builder, {OLD_KEY: OLD_RECORD})
+    receiver, coordinator = await _setup_receiver(
+        hass, receiver_entry_builder, {OLD_KEY: OLD_RECORD}
+    )
     _quiet(coordinator, temperature=None)
     coordinator.pending[NEW_KEY] = _pending(NEW_KEY)
 
-    assert [c.new_key for c in find_id_changes(hub, coordinator, NOW)] == [NEW_KEY]
+    assert [c.new_key for c in find_id_changes(receiver, coordinator, NOW)] == [NEW_KEY]
 
 
-async def test_not_when_the_humidity_disagrees(hass, hub_entry_builder, no_socket):
+async def test_not_when_the_humidity_disagrees(hass, receiver_entry_builder, no_socket):
     """Humidity is compared like temperature: an outdoor sensor is not a cellar's."""
-    hub, coordinator = await _setup_hub(hass, hub_entry_builder, {OLD_KEY: OLD_RECORD})
+    receiver, coordinator = await _setup_receiver(
+        hass, receiver_entry_builder, {OLD_KEY: OLD_RECORD}
+    )
     _quiet(coordinator, humidity=40.0)
     coordinator.pending[NEW_KEY] = _pending(
         NEW_KEY, humidity=40.0 + HUMIDITY_TOLERANCE + 1
     )
 
-    assert find_id_changes(hub, coordinator, NOW) == []
+    assert find_id_changes(receiver, coordinator, NOW) == []
 
 
 async def test_humidity_within_tolerance_still_matches(
-    hass, hub_entry_builder, no_socket
+    hass, receiver_entry_builder, no_socket
 ):
     """A hand on the sensor moves humidity too; a moderate change is fine."""
-    hub, coordinator = await _setup_hub(hass, hub_entry_builder, {OLD_KEY: OLD_RECORD})
+    receiver, coordinator = await _setup_receiver(
+        hass, receiver_entry_builder, {OLD_KEY: OLD_RECORD}
+    )
     _quiet(coordinator, humidity=40.0)
     coordinator.pending[NEW_KEY] = _pending(
         NEW_KEY, humidity=40.0 + HUMIDITY_TOLERANCE - 1
     )
 
-    assert [c.new_key for c in find_id_changes(hub, coordinator, NOW)] == [NEW_KEY]
+    assert [c.new_key for c in find_id_changes(receiver, coordinator, NOW)] == [NEW_KEY]
 
 
 async def test_a_device_with_no_comparable_reading_matches_on_the_other_clues(
-    hass, hub_entry_builder, no_socket
+    hass, receiver_entry_builder, no_socket
 ):
     """A door or motion sensor has nothing to compare; structure decides."""
-    hub, coordinator = await _setup_hub(hass, hub_entry_builder, {OLD_KEY: OLD_RECORD})
+    receiver, coordinator = await _setup_receiver(
+        hass, receiver_entry_builder, {OLD_KEY: OLD_RECORD}
+    )
     _quiet(coordinator, temperature=None)
     coordinator.pending[NEW_KEY] = _pending(NEW_KEY, temperature=None)
 
-    assert [c.new_key for c in find_id_changes(hub, coordinator, NOW)] == [NEW_KEY]
+    assert [c.new_key for c in find_id_changes(receiver, coordinator, NOW)] == [NEW_KEY]
 
 
 @pytest.mark.parametrize(
@@ -270,70 +292,74 @@ def test_only_a_short_gap_is_followed_automatically(gap, expected):
     assert IdChange(OLD_KEY, NEW_KEY, gap=gap).may_follow_automatically is expected
 
 
-async def test_not_when_two_candidates_fit(hass, hub_entry_builder, no_socket):
+async def test_not_when_two_candidates_fit(hass, receiver_entry_builder, no_socket):
     """Two plausible successors: guessing would be wrong half the time."""
-    hub, coordinator = await _setup_hub(hass, hub_entry_builder, {OLD_KEY: OLD_RECORD})
+    receiver, coordinator = await _setup_receiver(
+        hass, receiver_entry_builder, {OLD_KEY: OLD_RECORD}
+    )
     _quiet(coordinator)
     coordinator.pending[NEW_KEY] = _pending(NEW_KEY)
     coordinator.pending[f"{MODEL}-99-ch1"] = _pending(f"{MODEL}-99-ch1")
 
-    assert find_id_changes(hub, coordinator, NOW) == []
+    assert find_id_changes(receiver, coordinator, NOW) == []
 
 
 async def test_not_when_two_quiet_devices_fit_one_candidate(
-    hass, hub_entry_builder, no_socket
+    hass, receiver_entry_builder, no_socket
 ):
     """Two identical sensors re-batteried at once: leave the choice to the user."""
     second = f"{MODEL}-77-ch1"
-    hub, coordinator = await _setup_hub(
-        hass, hub_entry_builder, {OLD_KEY: OLD_RECORD, second: dict(OLD_RECORD)}
+    receiver, coordinator = await _setup_receiver(
+        hass, receiver_entry_builder, {OLD_KEY: OLD_RECORD, second: dict(OLD_RECORD)}
     )
     _quiet(coordinator)
     _quiet(coordinator, second)
     coordinator.pending[NEW_KEY] = _pending(NEW_KEY)
 
-    assert find_id_changes(hub, coordinator, NOW) == []
+    assert find_id_changes(receiver, coordinator, NOW) == []
 
 
 async def test_devices_without_an_id_are_never_paired(
-    hass, hub_entry_builder, no_socket
+    hass, receiver_entry_builder, no_socket
 ):
     """A channel-only key has no id to re-roll."""
     old = "Foo-ch1"
-    hub, coordinator = await _setup_hub(
-        hass, hub_entry_builder, {old: {CONF_MODEL: "Foo", DEVICE_FIELDS: []}}
+    receiver, coordinator = await _setup_receiver(
+        hass, receiver_entry_builder, {old: {CONF_MODEL: "Foo", DEVICE_FIELDS: []}}
     )
     _quiet(coordinator, old)
     coordinator.pending["Foo-5-ch1"] = _pending("Foo-5-ch1", model="Foo")
 
-    assert find_id_changes(hub, coordinator, NOW) == []
+    assert find_id_changes(receiver, coordinator, NOW) == []
 
 
 async def test_a_device_not_heard_this_session_counts_from_the_connection(
-    hass, hub_entry_builder, no_socket
+    hass, receiver_entry_builder, no_socket
 ):
-    """After a restart the silence is measured from when the hub connected."""
-    hub, coordinator = await _setup_hub(hass, hub_entry_builder, {OLD_KEY: OLD_RECORD})
-    coordinator.heard.pop(OLD_KEY, None)  # the startup baseline stays
+    """After a restart the silence is measured from when the receiver connected."""
+    receiver, coordinator = await _setup_receiver(
+        hass, receiver_entry_builder, {OLD_KEY: OLD_RECORD}
+    )
+    coordinator.received.pop(OLD_KEY, None)  # the startup baseline stays
     coordinator.devices.pop(OLD_KEY, None)
     coordinator.pending[NEW_KEY] = _pending(NEW_KEY)
 
     coordinator._connection_time = NOW - SILENCE - timedelta(minutes=1)
-    changes = find_id_changes(hub, coordinator, NOW)
+    changes = find_id_changes(receiver, coordinator, NOW)
     assert [c.new_key for c in changes] == [NEW_KEY]
     # When the old device went quiet is unknown, so it is never followed blindly.
     assert changes[0].gap is None
 
     coordinator._connection_time = NOW - timedelta(minutes=1)
-    assert find_id_changes(hub, coordinator, NOW) == []
+    assert find_id_changes(receiver, coordinator, NOW) == []
 
 
 # --------------------------------------------------------------------------- #
 # The tracker: a repair by default, an automatic follow when opted in.        #
 # --------------------------------------------------------------------------- #
-def _issue(hass, hub):
+def _issue(hass, receiver):
     return ir.async_get(hass).async_get_issue(
-        DOMAIN, f"{ISSUE_ID_CHANGED}_{hub.entry_id}_{OLD_KEY}"
+        DOMAIN, f"{ISSUE_ID_CHANGED}_{receiver.entry_id}_{OLD_KEY}"
     )
 
 
@@ -347,7 +373,7 @@ async def _announce(hass, coordinator, *, quiet_minutes: float | None = 20):
     if quiet_minutes is None:
         # Unheard this session; the entity startup baseline in ``last_seen`` is
         # left exactly as setup wrote it, as in production.
-        coordinator.heard.pop(OLD_KEY, None)
+        coordinator.received.pop(OLD_KEY, None)
         coordinator._connection_time = dt_util.utcnow() - SILENCE * 2
     else:
         _quiet(coordinator, minutes=quiet_minutes)
@@ -356,60 +382,66 @@ async def _announce(hass, coordinator, *, quiet_minutes: float | None = 20):
     shift = dt_util.utcnow() - NOW
     if quiet_minutes is not None:
         coordinator.last_seen[OLD_KEY] += shift
-        coordinator.heard[OLD_KEY] += shift
+        coordinator.received[OLD_KEY] += shift
     coordinator.pending[NEW_KEY].first_seen += shift
     coordinator.pending[NEW_KEY].last_seen += shift
     coordinator.emit_pending_update()
     await hass.async_block_till_done()
 
 
-async def test_a_match_raises_a_fixable_repair(hass, hub_entry_builder, no_socket):
+async def test_a_match_raises_a_fixable_repair(hass, receiver_entry_builder, no_socket):
     """Off by default: the user is asked, with enough on the card to decide."""
-    hub, coordinator = await _setup_hub(hass, hub_entry_builder, {OLD_KEY: OLD_RECORD})
+    receiver, coordinator = await _setup_receiver(
+        hass, receiver_entry_builder, {OLD_KEY: OLD_RECORD}
+    )
 
     await _announce(hass, coordinator)
 
-    issue = _issue(hass, hub)
+    issue = _issue(hass, receiver)
     assert issue is not None
     assert issue.is_fixable
     assert issue.data == {
-        "entry_id": hub.entry_id,
+        "entry_id": receiver.entry_id,
         "old_key": OLD_KEY,
         "new_key": NEW_KEY,
     }
     assert issue.translation_placeholders["new_key"] == NEW_KEY
     assert issue.translation_placeholders["gap"] == "15 min"
     # Nothing was re-keyed behind the user's back.
-    assert OLD_KEY in hub.data[CONF_DEVICES]
+    assert OLD_KEY in receiver.data[CONF_DEVICES]
 
 
 async def test_the_repair_clears_when_the_old_device_speaks_again(
-    hass, hub_entry_builder, no_socket
+    hass, receiver_entry_builder, no_socket
 ):
     """A device that was only briefly out of range withdraws the suggestion."""
-    hub, coordinator = await _setup_hub(hass, hub_entry_builder, {OLD_KEY: OLD_RECORD})
+    receiver, coordinator = await _setup_receiver(
+        hass, receiver_entry_builder, {OLD_KEY: OLD_RECORD}
+    )
     await _announce(hass, coordinator)
-    assert _issue(hass, hub) is not None
+    assert _issue(hass, receiver) is not None
 
-    coordinator.last_seen[OLD_KEY] = coordinator.heard[OLD_KEY] = dt_util.utcnow()
+    coordinator.last_seen[OLD_KEY] = coordinator.received[OLD_KEY] = dt_util.utcnow()
     coordinator.emit_pending_update()
     await hass.async_block_till_done()
 
-    assert _issue(hass, hub) is None
+    assert _issue(hass, receiver) is None
 
 
 async def test_confirming_the_repair_follows_the_new_id(
-    hass, hub_entry_builder, no_socket
+    hass, receiver_entry_builder, no_socket
 ):
     """The fix flow runs the replace and announces it on the bus."""
     from custom_components.rtl_433.repairs import async_create_fix_flow
 
-    hub, coordinator = await _setup_hub(hass, hub_entry_builder, {OLD_KEY: OLD_RECORD})
+    receiver, coordinator = await _setup_receiver(
+        hass, receiver_entry_builder, {OLD_KEY: OLD_RECORD}
+    )
     device = dr.async_get(hass).async_get_device_by_identifier(
-        (DOMAIN, f"{hub.entry_id}:{OLD_KEY}"), hub.entry_id
+        (DOMAIN, f"{receiver.entry_id}:{OLD_KEY}"), receiver.entry_id
     )
     await _announce(hass, coordinator)
-    issue = _issue(hass, hub)
+    issue = _issue(hass, receiver)
     fired = async_capture_events(hass, EVENT_DEVICE_ID_CHANGED)
 
     flow = await async_create_fix_flow(hass, issue.issue_id, issue.data)
@@ -421,11 +453,11 @@ async def test_confirming_the_repair_follows_the_new_id(
     await hass.async_block_till_done()
 
     assert done["type"] == "create_entry"
-    assert NEW_KEY in hub.data[CONF_DEVICES]
-    assert OLD_KEY not in hub.data[CONF_DEVICES]
+    assert NEW_KEY in receiver.data[CONF_DEVICES]
+    assert OLD_KEY not in receiver.data[CONF_DEVICES]
     assert [e.data for e in fired] == [
         {
-            "entry_id": hub.entry_id,
+            "entry_id": receiver.entry_id,
             "device_id": device.id,
             "name": device.name_by_user or device.name,
             "old_key": OLD_KEY,
@@ -435,12 +467,16 @@ async def test_confirming_the_repair_follows_the_new_id(
     ]
 
 
-async def test_confirming_a_stale_repair_aborts(hass, hub_entry_builder, no_socket):
+async def test_confirming_a_stale_repair_aborts(
+    hass, receiver_entry_builder, no_socket
+):
     """The device was removed meanwhile: nothing to move, and no traceback."""
     from custom_components.rtl_433.id_change import DeviceIdChangedRepairFlow
 
-    hub, _coordinator = await _setup_hub(hass, hub_entry_builder, {OLD_KEY: OLD_RECORD})
-    flow = DeviceIdChangedRepairFlow(hub, "Acurite-606TX-1-ch1", NEW_KEY)
+    receiver, _coordinator = await _setup_receiver(
+        hass, receiver_entry_builder, {OLD_KEY: OLD_RECORD}
+    )
+    flow = DeviceIdChangedRepairFlow(receiver, "Acurite-606TX-1-ch1", NEW_KEY)
     flow.hass = hass
 
     result = await flow.async_step_confirm({})
@@ -450,7 +486,7 @@ async def test_confirming_a_stale_repair_aborts(hass, hub_entry_builder, no_sock
 
 
 def _old_speaks_again(coordinator):
-    coordinator.last_seen[OLD_KEY] = coordinator.heard[OLD_KEY] = dt_util.utcnow()
+    coordinator.last_seen[OLD_KEY] = coordinator.received[OLD_KEY] = dt_util.utcnow()
 
 
 def _candidate_cleared(coordinator):
@@ -472,14 +508,16 @@ def _second_candidate(coordinator):
     [_old_speaks_again, _candidate_cleared, _candidate_ignored, _second_candidate],
 )
 async def test_an_open_repair_rechecks_the_pair_before_replacing(
-    hass, hub_entry_builder, no_socket, change
+    hass, receiver_entry_builder, no_socket, change
 ):
     """The evidence changed while the card was open: abort, move nothing."""
     from custom_components.rtl_433.repairs import async_create_fix_flow
 
-    hub, coordinator = await _setup_hub(hass, hub_entry_builder, {OLD_KEY: OLD_RECORD})
+    receiver, coordinator = await _setup_receiver(
+        hass, receiver_entry_builder, {OLD_KEY: OLD_RECORD}
+    )
     await _announce(hass, coordinator)
-    issue = _issue(hass, hub)
+    issue = _issue(hass, receiver)
     flow = await async_create_fix_flow(hass, issue.issue_id, issue.data)
     flow.hass = hass
     assert (await flow.async_step_init())["type"] == "form"
@@ -489,17 +527,17 @@ async def test_an_open_repair_rechecks_the_pair_before_replacing(
 
     assert result["type"] == "abort"
     assert result["reason"] == "device_id_change_stale"
-    assert OLD_KEY in hub.data[CONF_DEVICES]
-    assert NEW_KEY not in hub.data[CONF_DEVICES]
+    assert OLD_KEY in receiver.data[CONF_DEVICES]
+    assert NEW_KEY not in receiver.data[CONF_DEVICES]
 
 
 async def test_an_opted_in_device_follows_without_asking(
-    hass, hub_entry_builder, no_socket
+    hass, receiver_entry_builder, no_socket
 ):
     """``auto_replace`` on: re-keyed straight away, announced, no repair."""
-    hub, coordinator = await _setup_hub(
+    receiver, coordinator = await _setup_receiver(
         hass,
-        hub_entry_builder,
+        receiver_entry_builder,
         {OLD_KEY: {**OLD_RECORD, DEVICE_AUTO_REPLACE: True}},
     )
     fired = async_capture_events(hass, EVENT_DEVICE_ID_CHANGED)
@@ -507,11 +545,11 @@ async def test_an_opted_in_device_follows_without_asking(
     await _announce(hass, coordinator)
     await hass.async_block_till_done()
 
-    assert NEW_KEY in hub.data[CONF_DEVICES]
-    assert OLD_KEY not in hub.data[CONF_DEVICES]
+    assert NEW_KEY in receiver.data[CONF_DEVICES]
+    assert OLD_KEY not in receiver.data[CONF_DEVICES]
     # The opt-in travels with the device, so the next battery swap is followed too.
-    assert hub.data[CONF_DEVICES][NEW_KEY][DEVICE_AUTO_REPLACE] is True
-    assert _issue(hass, hub) is None
+    assert receiver.data[CONF_DEVICES][NEW_KEY][DEVICE_AUTO_REPLACE] is True
+    assert _issue(hass, receiver) is None
     assert [e.data["automatic"] for e in fired] == [True]
 
 
@@ -526,26 +564,26 @@ async def test_an_opted_in_device_follows_without_asking(
     ],
 )
 async def test_an_opted_in_device_is_asked_about_when_the_gap_is_long(
-    hass, hub_entry_builder, no_socket, quiet_minutes
+    hass, receiver_entry_builder, no_socket, quiet_minutes
 ):
     """Auto mode only covers a swap in progress; anything else becomes a repair."""
-    hub, coordinator = await _setup_hub(
+    receiver, coordinator = await _setup_receiver(
         hass,
-        hub_entry_builder,
+        receiver_entry_builder,
         {OLD_KEY: {**OLD_RECORD, DEVICE_AUTO_REPLACE: True}},
     )
     fired = async_capture_events(hass, EVENT_DEVICE_ID_CHANGED)
 
     await _announce(hass, coordinator, quiet_minutes=quiet_minutes)
 
-    assert OLD_KEY in hub.data[CONF_DEVICES]
-    assert NEW_KEY not in hub.data[CONF_DEVICES]
-    assert _issue(hass, hub) is not None
+    assert OLD_KEY in receiver.data[CONF_DEVICES]
+    assert NEW_KEY not in receiver.data[CONF_DEVICES]
+    assert _issue(hass, receiver) is not None
     assert fired == []
 
 
 async def test_the_startup_baseline_is_not_a_transmission(
-    hass, hub_entry_builder, no_socket
+    hass, receiver_entry_builder, no_socket
 ):
     """After a restart the entity baseline must not pass for a known short gap.
 
@@ -553,14 +591,14 @@ async def test_the_startup_baseline_is_not_a_transmission(
     ``last_seen`` to "now" for the never-heard device. A neighbour heard a
     minute later must still be a repair with an unknown gap, never followed.
     """
-    hub, coordinator = await _setup_hub(
+    receiver, coordinator = await _setup_receiver(
         hass,
-        hub_entry_builder,
+        receiver_entry_builder,
         {OLD_KEY: {**OLD_RECORD, DEVICE_AUTO_REPLACE: True}},
     )
     fired = async_capture_events(hass, EVENT_DEVICE_ID_CHANGED)
     assert OLD_KEY in coordinator.last_seen  # the startup baseline
-    assert OLD_KEY not in coordinator.heard
+    assert OLD_KEY not in coordinator.received
 
     now = dt_util.utcnow()
     restart = now - SILENCE - timedelta(minutes=1)
@@ -570,35 +608,39 @@ async def test_the_startup_baseline_is_not_a_transmission(
         NEW_KEY, first_seen=restart + timedelta(minutes=1)
     )
 
-    changes = find_id_changes(hub, coordinator, now)
+    changes = find_id_changes(receiver, coordinator, now)
     assert [c.gap for c in changes] == [None]
 
     coordinator.emit_pending_update()
     await hass.async_block_till_done()
-    assert OLD_KEY in hub.data[CONF_DEVICES]
-    assert NEW_KEY not in hub.data[CONF_DEVICES]
-    assert _issue(hass, hub).translation_placeholders["gap"] == "an unknown time"
+    assert OLD_KEY in receiver.data[CONF_DEVICES]
+    assert NEW_KEY not in receiver.data[CONF_DEVICES]
+    assert _issue(hass, receiver).translation_placeholders["gap"] == "an unknown time"
     assert fired == []
 
 
 # --------------------------------------------------------------------------- #
 # The setting itself.                                                         #
 # --------------------------------------------------------------------------- #
-async def test_the_switch_is_stored_only_when_on(hass, hub_entry_builder, no_socket):
+async def test_the_switch_is_stored_only_when_on(
+    hass, receiver_entry_builder, no_socket
+):
     """On stores ``True``; off drops the key; ``None`` leaves it as it was."""
-    hub, _coordinator = await _setup_hub(hass, hub_entry_builder, {OLD_KEY: OLD_RECORD})
+    receiver, _coordinator = await _setup_receiver(
+        hass, receiver_entry_builder, {OLD_KEY: OLD_RECORD}
+    )
 
     on = build_device_data(
-        hub, OLD_KEY, override=None, calibration=None, auto_replace=True
+        receiver, OLD_KEY, override=None, calibration=None, auto_replace=True
     )
     assert on[CONF_DEVICES][OLD_KEY][DEVICE_AUTO_REPLACE] is True
 
-    hass.config_entries.async_update_entry(hub, data=on)
-    untouched = build_device_data(hub, OLD_KEY, override=None, calibration=None)
+    hass.config_entries.async_update_entry(receiver, data=on)
+    untouched = build_device_data(receiver, OLD_KEY, override=None, calibration=None)
     assert untouched[CONF_DEVICES][OLD_KEY][DEVICE_AUTO_REPLACE] is True
 
     off = build_device_data(
-        hub, OLD_KEY, override=None, calibration=None, auto_replace=False
+        receiver, OLD_KEY, override=None, calibration=None, auto_replace=False
     )
     assert DEVICE_AUTO_REPLACE not in off[CONF_DEVICES][OLD_KEY]
 

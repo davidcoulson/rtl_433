@@ -25,8 +25,8 @@ The step order in :func:`async_replace_device` is load-bearing:
    a new ``entity_id`` (or a ``_2`` suffix) and orphan its history.
 
 Only the ``device_key`` *value* a row carries changes: the entity ``unique_id``
-template ``f"{hub_entry_id}:{device_key}:{object_suffix}"`` and the device
-identifiers template ``(DOMAIN, f"{hub_entry_id}:{device_key}")`` are re-emitted
+template ``f"{receiver_entry_id}:{device_key}:{object_suffix}"`` and the device
+identifiers template ``(DOMAIN, f"{receiver_entry_id}:{device_key}")`` are re-emitted
 verbatim, so nothing in ``COMPATIBILITY_CONTRACT.md`` moves.
 """
 
@@ -39,7 +39,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 
 from .const import CONF_DEVICES, CONF_MODEL, DEVICE_FIELDS, DOMAIN
-from .hub_settings import calibration_map_of
+from .receiver_settings import calibration_map_of
 
 
 class DeviceReplaceError(Exception):
@@ -159,7 +159,7 @@ async def async_replace_device(
         options[CONF_DEVICES] = option_devices
 
     # Step 5 below is the one reload. A moved calibration would otherwise also
-    # make the update listener reload the hub for the write that follows, so
+    # make the update listener reload the receiver for the write that follows, so
     # tell it the new calibration map is already accounted for.
     coordinator = hass.data.get(DOMAIN, {}).get(entry.entry_id)
     if coordinator is not None:

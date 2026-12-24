@@ -1,11 +1,11 @@
-"""Binary-sensor platform for the rtl_433 hub config entry.
+"""Binary-sensor platform for the rtl_433 receiver config entry.
 
-``async_setup_entry`` runs once for the hub config entry and delegates to the
-shared :func:`~custom_components.rtl_433.entity.async_setup_hub_platform`
-helper, which resolves the hub coordinator, builds a
+``async_setup_entry`` runs once for the receiver config entry and delegates to the
+shared :func:`~custom_components.rtl_433.entity.async_setup_receiver_platform`
+helper, which resolves the receiver coordinator, builds a
 :class:`Rtl433BinarySensor` for every device's observed mapped fields whose
 descriptor ``platform == "binary_sensor"`` (battery, tamper, contact/reed,
-alarm, leak), adds new devices/fields at runtime, and keeps the hub's devices
+alarm, leak), adds new devices/fields at runtime, and keeps the receiver's devices
 map current.
 
 Raw values are converted to ``True``/``False`` via
@@ -32,11 +32,17 @@ from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.restore_state import RestoredExtraData
 
 from .const import DOMAIN
-from .entity import Rtl433Entity, Rtl433HubEntity, async_setup_hub_platform
+from .entity import (
+    RESTORE_EVENT_TIME,
+    Rtl433Entity,
+    Rtl433ReceiverEntity,
+    async_setup_receiver_platform,
+    restored_event_time,
+    stored_event_time,
+)
 
 if TYPE_CHECKING:
     from pyrtl_433.library import FieldDescriptor
-    from pyrtl_433.normalizer import NormalizedEvent
 
     from .coordinator import Rtl433Coordinator
 
@@ -56,50 +62,22 @@ class Rtl433BinarySensor(Rtl433Entity, BinarySensorEntity):
     def __init__(
         self,
         coordinator: Rtl433Coordinator,
-        hub_entry_id: str,
+        receiver_entry_id: str,
         device_key: str,
         model: str,
         descriptor: FieldDescriptor,
     ) -> None:
         """Initialize binary-sensor-specific description fields."""
-        super().__init__(coordinator, hub_entry_id, device_key, model, descriptor)
+        super().__init__(coordinator, receiver_entry_id, device_key, model, descriptor)
         self._attr_device_class = descriptor.device_class
         self._attr_force_update = descriptor.force_update
 
         # Pending synthesized-clear timer unsub handle (clear_delay descriptors).
         self._clear_unsub: CALLBACK_TYPE | None = None
 
-        # Seed from the coordinator's last event if it already carries the field.
         # ``hass`` is not set yet, so any clear timer is (re)started in
         # ``async_added_to_hass`` from the seeded ``is_on``.
-        last_event = coordinator.devices.get(device_key)
-        if (
-            last_event is not None
-            and descriptor.field_key in last_event.fields
-            and not self._is_stale_detection(last_event)
-        ):
-            self._apply_value(last_event.fields[descriptor.field_key])
-
-    def _is_stale_detection(self, event: NormalizedEvent) -> bool:
-        """Whether ``event`` is an old detection a detect-only sensor must skip.
-
-        A ``clear_delay`` sensor's ``on`` *is* the detection, and its off is
-        synthesized by a timer. A replayed frame or a watchdog repaint of the
-        cached one is not a new detection, so applying it would turn an expired
-        occupancy back on and arm a fresh timer. Steady-state sensors (contacts)
-        keep seeding from replays as before.
-        """
-        return self._descriptor.clear_delay is not None and (
-            event.is_replay or event.is_repaint
-        )
-
-    @callback
-    def _handle_dispatch(self, event: NormalizedEvent) -> None:
-        """Skip stale detections (see :meth:`_is_stale_detection`)."""
-        if self._is_stale_detection(event):
-            self.async_write_ha_state()
-            return
-        super()._handle_dispatch(event)
+        self._seed_from_coordinator()
 
     def _apply_value(self, raw_value: Any) -> None:
         """Map a raw value to on/off via the descriptor's payload mapping.
@@ -120,6 +98,19 @@ class Rtl433BinarySensor(Rtl433Entity, BinarySensorEntity):
             and self.hass is not None
         ):
             self._schedule_clear()
+
+    def _current_value(self) -> Any:
+        """Return the on/off value."""
+        return self._attr_is_on
+
+    def _accepts_replay(self) -> bool:
+        """Refuse replays for a detect-only (``clear_delay``) descriptor.
+
+        Its ``on`` is a moment, not a held state: a replayed detection from
+        minutes ago is not occupancy now, and adopting it would re-arm the
+        synthesized-clear timer as if someone had just walked past.
+        """
+        return self._descriptor.clear_delay is None
 
     async def async_added_to_hass(self) -> None:
         """Start the clear timer if seeded/restored ``on`` before add."""
@@ -168,14 +159,19 @@ class Rtl433BinarySensor(Rtl433Entity, BinarySensorEntity):
         """Persist the on/off value independently of ``available``.
 
         Home Assistant writes ``unavailable`` as the *state* whenever
-        ``available`` is False, so a restart during a hub outage (or after a
+        ``available`` is False, so a restart during a receiver outage (or after a
         device's silence timeout elapsed) would otherwise lose the value
         entirely. Never-expire contacts are the ones that suffer: they may not
         transmit again for days.
         """
         if self._attr_is_on is None:
             return None
-        return RestoredExtraData({"is_on": self._attr_is_on})
+        return RestoredExtraData(
+            {
+                "is_on": self._attr_is_on,
+                RESTORE_EVENT_TIME: stored_event_time(self._value_time),
+            }
+        )
 
     async def _async_restore_state(self) -> None:
         """Restore the last known on/off state on startup.
@@ -205,29 +201,32 @@ class Rtl433BinarySensor(Rtl433Entity, BinarySensorEntity):
         its silence timeout when Home Assistant stopped.
         """
         extra = await self.async_get_last_extra_data()
-        if extra is not None and (stored := extra.as_dict().get("is_on")) is not None:
-            return bool(stored)
+        if extra is not None:
+            stored = extra.as_dict()
+            if (is_on := stored.get("is_on")) is not None:
+                self._value_time = restored_event_time(stored)
+                return bool(is_on)
         last_state = await self.async_get_last_state()
         if last_state is None or last_state.state in (None, "unknown", "unavailable"):
             return None
         return last_state.state == "on"
 
 
-class Rtl433HubConnectivity(Rtl433HubEntity, BinarySensorEntity):
-    """Reports whether the hub's WebSocket connection is currently open."""
+class Rtl433ReceiverConnectivity(Rtl433ReceiverEntity, BinarySensorEntity):
+    """Reports whether the receiver's WebSocket connection is currently open."""
 
     _attr_device_class = BinarySensorDeviceClass.CONNECTIVITY
     _attr_entity_category = EntityCategory.DIAGNOSTIC
     _attr_name = "Connectivity"
 
-    def __init__(self, coordinator: Rtl433Coordinator, hub_entry_id: str) -> None:
+    def __init__(self, coordinator: Rtl433Coordinator, receiver_entry_id: str) -> None:
         """Initialize the connectivity entity with a stable unique_id."""
-        super().__init__(coordinator, hub_entry_id)
-        self._attr_unique_id = f"{hub_entry_id}:hub:connectivity"
+        super().__init__(coordinator, receiver_entry_id)
+        self._attr_unique_id = f"{receiver_entry_id}:hub:connectivity"
 
     @property
     def is_on(self) -> bool:
-        """Return True while the hub's WebSocket connection is open."""
+        """Return True while the receiver's WebSocket connection is open."""
         return self._coordinator.connected
 
     @property
@@ -241,9 +240,9 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up rtl_433 binary sensors for every device under the hub entry."""
+    """Set up rtl_433 binary sensors for every device under the receiver entry."""
     coordinator = hass.data[DOMAIN][entry.entry_id]
-    async_add_entities([Rtl433HubConnectivity(coordinator, entry.entry_id)])
-    await async_setup_hub_platform(
+    async_add_entities([Rtl433ReceiverConnectivity(coordinator, entry.entry_id)])
+    await async_setup_receiver_platform(
         hass, entry, async_add_entities, PLATFORM, Rtl433BinarySensor
     )

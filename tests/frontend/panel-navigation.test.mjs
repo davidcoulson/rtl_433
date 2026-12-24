@@ -91,7 +91,7 @@ test("the overview never resolves to a within-panel move", () => {
 test("a known path segment picks its own view", () => {
   assert.equal(viewFor("").view, "overview");
   assert.equal(viewFor("discovered").view, "discovered");
-  assert.equal(viewFor("options").form, "hub");
+  assert.equal(viewFor("options").form, "receiver");
   assert.equal(viewFor("device-settings").form, "device");
   assert.equal(viewFor("mappings").form, "mappings");
 });
@@ -154,25 +154,25 @@ test("moving between two subviews changes nothing either way", () => {
 
 test("the discovered view follows the receiver it is pointed at", async () => {
   // With two receivers, a candidate heard only by the second could not be
-  // added: the view always subscribed to the first loaded hub, whatever the
+  // added: the view always subscribed to the first loaded receiver, whatever the
   // path or Home Assistant's Configure link named.
   const { chooseEntry } = await import(
     resolve(HERE, "../../custom_components/rtl_433/frontend/rtl_433-panel.js")
   );
-  const hubs = [
+  const receivers = [
     { entry_id: "A", loaded: true },
     { entry_id: "B", loaded: true },
   ];
   // The path wins, then the `?config_entry=` query, then the current one.
-  assert.equal(chooseEntry(hubs, ["B", "A"], "A"), "B");
-  assert.equal(chooseEntry(hubs, [null, "B"], null), "B");
-  assert.equal(chooseEntry(hubs, [null, null], "B"), "B");
+  assert.equal(chooseEntry(receivers, ["B", "A"], "A"), "B");
+  assert.equal(chooseEntry(receivers, [null, "B"], null), "B");
+  assert.equal(chooseEntry(receivers, [null, null], "B"), "B");
   // A stale id falls through rather than subscribing to a removed receiver.
-  assert.equal(chooseEntry(hubs, ["gone", "B"], "A"), "B");
-  assert.equal(chooseEntry(hubs, ["gone"], "gone"), "A");
-  // Nothing named: a loaded hub before one mid-reload, as on first load.
+  assert.equal(chooseEntry(receivers, ["gone", "B"], "A"), "B");
+  assert.equal(chooseEntry(receivers, ["gone"], "gone"), "A");
+  // Nothing named: a loaded receiver before one mid-reload, as on first load.
   assert.equal(
-    chooseEntry([{ entry_id: "A", loaded: false }, hubs[1]], [], null),
+    chooseEntry([{ entry_id: "A", loaded: false }, receivers[1]], [], null),
     "B"
   );
   assert.equal(chooseEntry([], ["B"], "A"), null);

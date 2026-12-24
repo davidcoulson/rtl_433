@@ -5,18 +5,18 @@ Device availability has two independent gates, both owned here:
 *Per-device silence.* rtl_433 devices do not announce going offline, so
 availability is inferred from silence: a periodic watchdog flips a device
 unavailable once its last-seen age exceeds the device's effective timeout. This
-module holds the timeout-resolution ladder (per-device override → hub default →
+module holds the timeout-resolution ladder (per-device override → receiver default →
 device-class default), the event-driven vs periodic classification that supplies
 the class default, and the watchdog tick itself.
 
-*Hub connection.* The silence gate is only meaningful while the integration is
+*Receiver connection.* The silence gate is only meaningful while the integration is
 listening. Once the WebSocket to the rtl_433 server is down the integration
 hears nothing at all, so no device's cached state can be trusted — the same
 situation an MQTT availability topic covers with an LWT, and the same gate
-``zwave_js`` applies when its driver connection drops. :meth:`hub_available` is
+``zwave_js`` applies when its driver connection drops. :meth:`receiver_available` is
 that gate, and like every Home Assistant integration that gates on a live
 connection flag it flips **immediately**: ``True`` exactly while the socket is
-open. With it closed, *every* device behind the hub reads unavailable regardless
+open. With it closed, *every* device behind the receiver reads unavailable regardless
 of its own timeout — including the never-expire event-driven devices, whose
 exemption is about silence, not about the transport being gone.
 
@@ -36,13 +36,13 @@ replay is flagged ``is_replay`` and ``Rtl433Event`` drops it before firing (see
 
 The gate is evaluated lazily by the entities (like the silence gate), so it is
 always correct. The coordinator only has to *repaint*: ``base.py`` calls
-:meth:`_async_sync_hub_availability` on both connection edges and the watchdog
-tick calls it as a backstop. That method dispatches ``signal_hub_availability``
+:meth:`_async_sync_receiver_availability` on both connection edges and the watchdog
+tick calls it as a backstop. That method dispatches ``signal_receiver_availability``
 exactly once per flip.
 
 :class:`_AvailabilityMixin` is mixed into ``Rtl433Coordinator`` (see ``base.py``).
 It relies on the runtime state declared in that class's ``__init__``
-(``last_seen``, ``available``, ``devices``, ``event_driven_keys``,
+(``last_seen``, ``available``, ``devices``, ``event_driven_keys_for_model``,
 ``availability_timeout``, ``effective_timeout_resolver``, ``_logged_timeouts``,
 ``_disconnected_since``, ``_devices_offline``) and on ``_dispatch`` from
 :class:`._events._EventProcessingMixin`.
@@ -53,6 +53,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 
 from pyrtl_433.availability import is_event_driven, known_field_keys
+from pyrtl_433.normalizer import NormalizedEvent
 
 from homeassistant.core import callback
 from homeassistant.helpers.dispatcher import async_dispatcher_send
@@ -61,10 +62,11 @@ from homeassistant.util import dt as dt_util
 from ..const import (
     AVAILABILITY_TIMEOUT_NEVER,
     CONF_DEVICES,
+    CONF_MODEL,
     DEVICE_FIELDS,
     LOGGER,
     class_default_timeout,
-    signal_hub_availability,
+    signal_receiver_availability,
 )
 
 # How often the availability watchdog evaluates last-seen vs effective timeout.
@@ -72,18 +74,18 @@ _WATCHDOG_INTERVAL = timedelta(seconds=30)
 
 
 class _AvailabilityMixin:
-    """Effective-timeout resolution, the hub-connection gate, and the watchdog."""
+    """Effective-timeout resolution, the receiver-connection gate, and the watchdog."""
 
     # ------------------------------------------------------------------ #
-    # Hub-connection availability gate                                   #
+    # Receiver-connection availability gate                                   #
     # ------------------------------------------------------------------ #
     @property
-    def hub_available(self) -> bool:
-        """Whether the integration can currently hear this hub at all.
+    def receiver_available(self) -> bool:
+        """Whether the integration can currently hear this receiver at all.
 
         Exactly the socket state: no grace window, no debounce. While the
         WebSocket is down the integration receives nothing, so no device's cached
-        reading means anything and every entity behind the hub reads unavailable.
+        reading means anything and every entity behind the receiver reads unavailable.
 
         Evaluated lazily — entities read it in their own ``available`` — so it is
         correct between the repaint edges too.
@@ -108,13 +110,13 @@ class _AvailabilityMixin:
         if self._ever_connected:
             LOGGER.info(
                 "rtl_433 lost the connection to %s; reconnecting, and marking "
-                "all %d device(s) behind this hub unavailable until it is back",
+                "all %d device(s) behind this receiver unavailable until it is back",
                 self.log_url,
                 self._gated_device_count(),
             )
         else:
             LOGGER.debug("rtl_433 waiting for the first connection to %s", self.log_url)
-        self._async_sync_hub_availability()
+        self._async_sync_receiver_availability()
 
     @callback
     def _async_note_connected(self) -> None:
@@ -128,27 +130,29 @@ class _AvailabilityMixin:
                 (dt_util.utcnow() - since).total_seconds(),
             )
         self._ever_connected = True
-        self._async_sync_hub_availability()
+        self._async_sync_receiver_availability()
 
     @callback
-    def _async_sync_hub_availability(self) -> None:
-        """Dispatch a repaint when the hub-connection gate flips.
+    def _async_sync_receiver_availability(self) -> None:
+        """Dispatch a repaint when the receiver-connection gate flips.
 
         Idempotent: it compares the live gate against the last dispatched value
         and returns without a dispatch when nothing changed, so both connection
         edges and every watchdog tick can call it freely.
         """
-        offline = not self.hub_available
+        offline = not self.receiver_available
         if offline == self._devices_offline:
             return
         self._devices_offline = offline
         if not offline:
             LOGGER.info(
-                "rtl_433 connection to %s restored; devices behind this hub are "
+                "rtl_433 connection to %s restored; devices behind this receiver are "
                 "available again as they report in",
                 self.log_url,
             )
-        async_dispatcher_send(self.hass, signal_hub_availability(self.entry.entry_id))
+        async_dispatcher_send(
+            self.hass, signal_receiver_availability(self.entry.entry_id)
+        )
 
     def _gated_device_count(self) -> int:
         """How many devices the gate actually takes unavailable.
@@ -185,14 +189,32 @@ class _AvailabilityMixin:
         live = None if normalized is None else normalized.fields
         return known_field_keys(adopted, live)
 
+    def _event_driven_keys(self, device_key: str) -> frozenset[str]:
+        """Return the event-driven field keys for a device's model.
+
+        The model comes from the persisted record first, which is what the entity
+        platforms resolve descriptors with and is known before a device silent
+        since a restart transmits again. The live event covers a device still being
+        added, whose record is not written yet. With neither, only the global
+        mappings apply.
+        """
+        if self.event_driven_keys_for_model is None:
+            return frozenset()
+        device_cfg = self.entry.data.get(CONF_DEVICES, {}).get(device_key, {})
+        model = device_cfg.get(CONF_MODEL)
+        if not model and (normalized := self.devices.get(device_key)) is not None:
+            model = normalized.model
+        return self.event_driven_keys_for_model(model)
+
     def _class_default_timeout(self, device_key: str) -> int:
         """Return the device-class default timeout for a device.
 
         Classifies event-driven vs periodic from the device's restart-safe field
         set (:meth:`_known_field_keys` — adopted fields unioned with the latest
-        live payload) against ``self.event_driven_keys`` (derived from the entry's
-        device library). An event-driven device (open/close/motion/button/
-        doorbell — no periodic check-in) gets the never-expire default; everything
+        live payload) against the keys that are event-driven for its model
+        (:meth:`_event_driven_keys`, derived from the entry's device library). An
+        event-driven device (open/close/motion/button/doorbell — no periodic
+        check-in) gets the never-expire default; everything
         else, including a device with no known fields at all, gets the periodic
         default. Reading the adopted fields — not only the live payload — is what
         keeps an event device that has been silent since a restart on never-expire
@@ -200,13 +222,13 @@ class _AvailabilityMixin:
         timeout.
         """
         payload = dict.fromkeys(self._known_field_keys(device_key))
-        return class_default_timeout(payload, self.event_driven_keys)
+        return class_default_timeout(payload, self._event_driven_keys(device_key))
 
     def is_event_driven_device(self, device_key: str) -> bool:
         """Whether the device's known fields mark it event-driven (no check-in).
 
         Delegates to :func:`pyrtl_433.availability.is_event_driven`: ``True``
-        when any of the device's field keys is in ``self.event_driven_keys``
+        when any of the device's field keys is event-driven for its model
         (open/close/motion/button/doorbell — transmits only on a state change, so
         availability never expires and conveys no freshness). Considers both the
         restart-safe adopted fields and the latest live payload (via
@@ -217,18 +239,18 @@ class _AvailabilityMixin:
         availability class default.
         """
         return is_event_driven(
-            self._known_field_keys(device_key), self.event_driven_keys
+            self._known_field_keys(device_key), self._event_driven_keys(device_key)
         )
 
     def _resolve_timeout(self, device_key: str) -> tuple[int, str]:
         """Resolve the effective timeout and the tier that produced it.
 
-        Resolution order: per-device override → explicit hub default → device-class
+        Resolution order: per-device override → explicit receiver default → device-class
         default (from the latest payload) → ``DEFAULT_AVAILABILITY_TIMEOUT``. The
         resolver returns a concrete int for the two explicit tiers (including
         ``0`` = never-expire) or ``None`` when neither is set, in which case the
         device-class default applies. The second element is a short, DEBUG-only
-        label of which tier won (the resolver collapses override and hub default
+        label of which tier won (the resolver collapses override and receiver default
         into one ``int`` so they cannot be told apart here).
         """
         if self.effective_timeout_resolver is not None:
@@ -242,9 +264,9 @@ class _AvailabilityMixin:
                 )
             else:
                 if resolved is not None:
-                    return resolved, "override-or-hub"
+                    return resolved, "override-or-receiver"
                 return self._class_default_timeout(device_key), "class-default"
-        return self.availability_timeout, "hub-default"
+        return self.availability_timeout, "receiver-default"
 
     def _effective_timeout(self, device_key: str) -> int:
         """Resolve the effective timeout for a device (see :meth:`_resolve_timeout`)."""
@@ -270,11 +292,11 @@ class _AvailabilityMixin:
     async def _async_watchdog(self, _now: datetime) -> None:
         """Mark devices unavailable when their last-seen exceeds the timeout.
 
-        Re-checks the hub-connection gate first, as a backstop in case a
+        Re-checks the receiver-connection gate first, as a backstop in case a
         connection edge was ever missed: whatever the individual timeouts say, an
-        unreachable hub takes every device with it.
+        unreachable receiver takes every device with it.
         """
-        self._async_sync_hub_availability()
+        self._async_sync_receiver_availability()
         now = dt_util.utcnow()
         for device_key, seen in list(self.last_seen.items()):
             timeout, source = self._resolve_timeout(device_key)
@@ -293,12 +315,14 @@ class _AvailabilityMixin:
                     device_key,
                     timeout,
                 )
-                normalized = self.devices.get(device_key)
-                if normalized is not None:
-                    # A watchdog re-paint of the cached event is not a replay (so
-                    # measurement entities re-read availability), but it is also not
-                    # a transmission: ``is_repaint`` tells ``Rtl433Event`` not to
-                    # (re-)fire the stale cached value as a fresh event.
-                    self._dispatch(
-                        device_key, normalized, is_replay=False, is_repaint=True
-                    )
+                # A device not heard since startup or a reload has no cached
+                # event, but its entities still have to re-read availability, so
+                # an empty one stands in for it.
+                normalized = self.devices.get(device_key) or NormalizedEvent(
+                    device_key=device_key, model=""
+                )
+                # A watchdog re-paint of the cached event is not a replay (so
+                # measurement entities re-read availability), but it is also not
+                # a transmission: ``is_repaint`` tells ``Rtl433Event`` not to
+                # (re-)fire the stale cached value as a fresh event.
+                self._dispatch(device_key, normalized, is_replay=False, is_repaint=True)

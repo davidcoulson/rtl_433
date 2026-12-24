@@ -1,4 +1,4 @@
-"""Push coordinator for one rtl_433 server (hub config entry).
+"""Push coordinator for one rtl_433 server (receiver config entry).
 
 This module is the Home Assistant adapter over :class:`pyrtl_433.Rtl433Client`.
 The client owns the transport — the WebSocket connect/reconnect loop, JSON frame
@@ -7,7 +7,7 @@ getters/setters — while this coordinator owns the *framework policy* the libra
 deliberately leaves out: injecting Home Assistant's shared aiohttp session,
 fanning normalized events out over HA's dispatcher keyed by device, adopting and
 enforcing the managed SDR settings on every (re)connect, running the availability
-watchdog, and refreshing the hub device-registry identity.
+watchdog, and refreshing the receiver device-registry identity.
 
 The coordinator is one class, ``Rtl433Coordinator``, assembled here from three
 policy mixins so each concern lives in its own file and ``__init__`` stays the
@@ -24,8 +24,8 @@ single place every runtime attribute is declared:
 
 The client's callbacks are wired into this coordinator: ``on_event`` ->
 :meth:`._events._EventProcessingMixin._on_client_event` (HA-side dispatch), and
-``on_hub_update`` -> :meth:`_emit_hub_update` (connect/disconnect edge handling,
-hub-identity refresh, and the ``signal_hub_update`` dispatch). The library client
+``on_hub_update`` -> :meth:`_emit_receiver_update` (connect/disconnect edge handling,
+receiver-identity refresh, and the ``signal_receiver_update`` dispatch). The library client
 does not own the managed-SDR policy or the availability watchdog, so those are
 driven here off the connect edge and a HA time-interval respectively.
 
@@ -43,14 +43,14 @@ accepts the pieces it needs as injectable attributes:
   The integration setup wires this to the new-device dispatch; the coordinator
   never imports the entity platforms.
 - ``effective_timeout_resolver`` — called with ``device_key`` to resolve the
-  per-device availability timeout (override → hub default). The integration setup
-  wires this; the fallback is the hub default.
+  per-device availability timeout (override → receiver default). The integration setup
+  wires this; the fallback is the receiver default.
 - ``effective_clear_delay_resolver`` — called with ``device_key`` to resolve the
   per-device motion clear-delay (override → default). The integration setup wires
   this; the binary_sensor reads it. The fallback is the motion default.
-- ``hub_info_callback`` — called (no args) when the SDR device identity
+- ``receiver_info_callback`` — called (no args) when the SDR device identity
   (``dev_info``/``dev_query``, learned by the client on each connect) is first
-  seen or changes. The integration setup wires this to refresh the hub
+  seen or changes. The integration setup wires this to refresh the receiver
   device-registry entry's model/manufacturer/serial; the coordinator never
   touches the device registry itself.
 """
@@ -84,9 +84,9 @@ from ..const import (
     SDR_STORE_VERSION,
     sdr_store_key,
     signal_device_update,
-    signal_hub_noise,
-    signal_hub_update,
     signal_pending_update,
+    signal_receiver_noise,
+    signal_receiver_update,
 )
 from ._events import PendingDevice, _EventProcessingMixin
 from ._sdr import _SdrSettingsMixin, _SdrStore
@@ -111,6 +111,29 @@ class _CallbackOnlyQueue(asyncio.Queue[Any]):
         """Keep everything except an event, which the callback already took."""
         if not isinstance(item, NormalizedEvent):
             super().put_nowait(item)
+
+
+@dataclasses.dataclass
+class ReceiverSession:
+    """What a receiver has heard since Home Assistant started, per ``device_key``.
+
+    A config-entry reload rebuilds the coordinator and every entity, but the
+    values restored a moment later are the ones the entities just held. This is
+    kept on ``hass.data`` across the reload so those values stay current for
+    exactly as long as they would have without it. It is never persisted: after
+    a restart the restored values may be older than the last ones recorded.
+    """
+
+    # When each device was last heard live, or first set up if it has not been.
+    last_seen: dict[str, datetime] = dataclasses.field(default_factory=dict)
+    # The ``object_suffix`` of each entity whose value a message has confirmed.
+    heard: dict[str, set[str]] = dataclasses.field(default_factory=dict)
+
+    def forget_all_but(self, device_keys: set[str]) -> None:
+        """Drop devices that are no longer added, such as a replaced one."""
+        for record in (self.last_seen, self.heard):
+            for device_key in record.keys() - device_keys:
+                del record[device_key]
 
 
 class _TimeWeightedMean:
@@ -159,9 +182,9 @@ class _TimeWeightedMean:
 
 
 class Rtl433Coordinator(_SdrSettingsMixin, _EventProcessingMixin, _AvailabilityMixin):
-    """HA adapter that owns and drives a :class:`pyrtl_433.Rtl433Client` for one hub.
+    """HA adapter that owns and drives a :class:`pyrtl_433.Rtl433Client` for one receiver.
 
-    All state is scoped to a single config entry, so multiple hubs coexist.
+    All state is scoped to a single config entry, so multiple receivers coexist.
     Behavior is grouped into the mixins listed in the module docstring; every
     runtime attribute those mixins read is declared in :meth:`__init__` below.
 
@@ -171,18 +194,19 @@ class Rtl433Coordinator(_SdrSettingsMixin, _EventProcessingMixin, _AvailabilityM
 
     Injectable attributes (wired by the integration setup in ``__init__.py``):
         ``skip_keys``: ``set[str]`` of keys excluded from measurement fields.
-        ``event_driven_keys``: ``frozenset[str]`` of rtl_433 field keys that mark
-            a device as event-driven (never-expire availability default).
-        ``manage_settings``: ``bool`` per-hub toggle for adopting + enforcing the
+        ``event_driven_keys_for_model``: ``Callable[[str | None], frozenset[str]]``
+            returning the rtl_433 field keys that mark a device of that model as
+            event-driven (never-expire availability default).
+        ``manage_settings``: ``bool`` per-receiver toggle for adopting + enforcing the
             managed SDR settings. When ``True`` the coordinator adopts the
             server's current settings on first connect, persists the desired
             state to a ``Store``, and replays it on every reconnect; when
             ``False`` the desired-state ``Store`` is wiped on load and the
-            receiver's settings are left untouched.
+            radio's settings are left untouched.
         ``new_device_callback``: ``Callable[[str, str, bool], None] | None``.
         ``effective_timeout_resolver``: ``Callable[[str], int | None] | None``.
             Returns the device's explicit timeout (per-device override → explicit
-            hub default), or ``None`` when neither is set so the coordinator
+            receiver default), or ``None`` when neither is set so the coordinator
             applies the device-class default from the device's latest payload.
         ``effective_clear_delay_resolver``: ``Callable[[str], int] | None``.
 
@@ -208,9 +232,9 @@ class Rtl433Coordinator(_SdrSettingsMixin, _EventProcessingMixin, _AvailabilityM
         ``device_fields``: ``dict[str, set[str]]`` field keys seen per device.
         ``connected``: ``bool`` whether the client's socket is currently open
             (delegates to the client).
-        ``hub_available``: ``bool`` whether the integration can hear this hub —
+        ``receiver_available``: ``bool`` whether the integration can hear this receiver —
             the socket state, with no grace window, which takes every device
-            behind the hub unavailable the moment it drops (see ``_watchdog.py``).
+            behind the receiver unavailable the moment it drops (see ``_watchdog.py``).
         ``meta``: ``dict[str, Any]`` latest SDR/meta configuration (client-sourced).
         ``stats``: ``dict[str, Any]`` latest server-stats payload (client-sourced).
 
@@ -237,9 +261,12 @@ class Rtl433Coordinator(_SdrSettingsMixin, _EventProcessingMixin, _AvailabilityM
         availability_timeout: int = DEFAULT_AVAILABILITY_TIMEOUT,
         initial_center_frequency: float | None = None,
         skip_keys: set[str] | frozenset[str] | None = None,
-        event_driven_keys: frozenset[str] | None = None,
+        event_driven_keys_for_model: (
+            Callable[[str | None], frozenset[str]] | None
+        ) = None,
         adopted_keys: set[str] | frozenset[str] | None = None,
         ignored_keys: set[str] | frozenset[str] | None = None,
+        session: ReceiverSession | None = None,
     ) -> None:
         """Initialize the coordinator with connection params and runtime state."""
         self.hass = hass
@@ -250,7 +277,7 @@ class Rtl433Coordinator(_SdrSettingsMixin, _EventProcessingMixin, _AvailabilityM
         self.path = path
         self.secure = secure
 
-        # --- Per-hub configuration (may be updated by the options flow) -------
+        # --- Per-receiver configuration (may be updated by the options flow) -------
         # Default ``True`` so every existing construction site (including tests
         # and pre-Task-3 wiring) keeps adopting + enforcing the SDR settings.
         self.manage_settings = manage_settings
@@ -267,13 +294,13 @@ class Rtl433Coordinator(_SdrSettingsMixin, _EventProcessingMixin, _AvailabilityM
         # entities as a measurement field. The client always excludes it too, but
         # keep it here so the injected skip-key set the client receives is explicit.
         self.skip_keys.add("time")
-        # rtl_433 field keys whose presence marks a device as event-driven (no
-        # periodic check-in -> never-expire availability). Derived from the
-        # entry's device library by the setup layer (``event_driven_field_keys``)
-        # and passed in; an empty set means "classify everything as periodic".
-        self.event_driven_keys: frozenset[str] = (
-            event_driven_keys if event_driven_keys is not None else frozenset()
-        )
+        # Returns the rtl_433 field keys whose presence marks a device of the
+        # given model as event-driven (no periodic check-in -> never-expire
+        # availability). A lookup rather than one set because ``models:`` mappings
+        # classify the same key differently per model. Backed by the entry's device
+        # library in the setup layer (``event_driven_field_keys``); ``None`` means
+        # "classify everything as periodic".
+        self.event_driven_keys_for_model = event_driven_keys_for_model
 
         # --- Injectable hooks (wired by the integration setup) ----------------
         self.new_device_callback: Callable[[str, str, bool], None] | None = None
@@ -288,20 +315,20 @@ class Rtl433Coordinator(_SdrSettingsMixin, _EventProcessingMixin, _AvailabilityM
         self.known_field_keys: frozenset[str] = frozenset()
         # Called (no args) when the SDR device identity (``dev_info``/``dev_query``)
         # is first learned or changes on a (re)connect, so the setup layer can
-        # refresh the hub device-registry entry's model/manufacturer/serial.
-        self.hub_info_callback: Callable[[], None] | None = None
+        # refresh the receiver device-registry entry's model/manufacturer/serial.
+        self.receiver_info_callback: Callable[[], None] | None = None
 
         # Per-device calibration snapshot captured at setup (analogous to
         # ``manage_settings``): ``{device_key: {commodity, unit, scale}}`` for
         # every device with a calibration. ``_async_update_listener`` reloads the
-        # hub only when the live calibration map differs from this snapshot, so a
+        # receiver only when the live calibration map differs from this snapshot, so a
         # routine devices-map upsert (which leaves calibrations untouched) never
         # triggers a reload. Wired by the integration setup in ``__init__.py``.
         self.calibration_snapshot: dict[str, dict[str, Any]] = {}
 
-        # Per-hub user mappings snapshot captured at setup (analogous to
+        # Per-receiver user mappings snapshot captured at setup (analogous to
         # ``calibration_snapshot``): the stored ``entry.data[CONF_USER_MAPPINGS]``
-        # override object. ``_async_update_listener`` reloads the hub only when the
+        # override object. ``_async_update_listener`` reloads the receiver only when the
         # live mappings differ from this snapshot, so a routine devices-map upsert
         # never triggers a reload. Wired by the integration setup in ``__init__.py``.
         self.user_mappings_snapshot: dict[str, Any] = {}
@@ -311,7 +338,7 @@ class Rtl433Coordinator(_SdrSettingsMixin, _EventProcessingMixin, _AvailabilityM
         # rebind flows write a new target into ``entry.data`` without reloading the
         # entry themselves (Home Assistant forbids combining an update listener
         # with the reloading config-flow helpers), so ``_async_update_listener``
-        # compares the live value against this snapshot and reloads the hub when it
+        # compares the live value against this snapshot and reloads the receiver when it
         # differs. Wired by the integration setup in ``__init__.py``.
         self.connection_snapshot: tuple[Any, ...] = ()
 
@@ -357,12 +384,16 @@ class Rtl433Coordinator(_SdrSettingsMixin, _EventProcessingMixin, _AvailabilityM
         # devices are not capped: each one exists because the user asked for it,
         # and its entities are reading the state held here.
         self.devices: dict[str, NormalizedEvent] = {}
-        self.last_seen: dict[str, datetime] = {}
+        # ``last_seen`` and ``heard`` belong to the session, not to this
+        # coordinator, so that a reload does not forget them.
+        self.session = session if session is not None else ReceiverSession()
+        self.session.forget_all_but(self.adopted)
+        self.last_seen: dict[str, datetime] = self.session.last_seen
         # Only real reception lands here. ``last_seen`` also carries the entity
         # startup baseline (so a restored state shows until the timeout), which
-        # must never pass for a transmission: the Last seen sensor and the
-        # id-change matcher read this map instead.
-        self.heard: dict[str, datetime] = {}
+        # must never pass for a transmission: the id-change matcher reads this map
+        # instead.
+        self.received: dict[str, datetime] = {}
         self.available: dict[str, bool] = {}
         self.seen_fields: set[str] = set()
         self.device_fields: dict[str, set[str]] = {}
@@ -374,7 +405,7 @@ class Rtl433Coordinator(_SdrSettingsMixin, _EventProcessingMixin, _AvailabilityM
 
         # UTC time of the current successful connection (``None`` while
         # disconnected). Set on the connect edge and cleared on drop in
-        # :meth:`_emit_hub_update`; it anchors the pre-connection-backlog gate that
+        # :meth:`_emit_receiver_update`; it anchors the pre-connection-backlog gate that
         # :meth:`._events._EventProcessingMixin._on_client_event` re-derives (the
         # library owns the replay classification but does not carry ``is_backlog``
         # on the event object). The library also keeps its own connection anchor
@@ -382,24 +413,24 @@ class Rtl433Coordinator(_SdrSettingsMixin, _EventProcessingMixin, _AvailabilityM
         # edge, so the two agree to within the callback latency (well inside the
         # ``DISCOVERY_BACKLOG_GRACE`` window).
         self._connection_time: datetime | None = None
-        # Previous client-connected state, so :meth:`_emit_hub_update` can detect
+        # Previous client-connected state, so :meth:`_emit_receiver_update` can detect
         # the connect/disconnect edge (the client's ``on_hub_update`` also fires on
         # every meta/stats refresh, where connectivity is unchanged).
         self._was_connected = False
-        # --- Hub-connection availability gate (see ``_watchdog.py``) ---------
+        # --- Receiver-connection availability gate (see ``_watchdog.py``) ---------
         # UTC time the socket last dropped, or ``None`` while connected. The gate
         # itself reads the socket directly and flips instantly, so this is purely
         # reporting: the outage duration in the reconnect log line, and
         # ``disconnected_since`` in a diagnostics dump.
         self._disconnected_since: datetime | None = None
-        # Last gate state dispatched on ``signal_hub_availability``, so the
+        # Last gate state dispatched on ``signal_receiver_availability``, so the
         # repaint fires once per flip rather than on every check.
         self._devices_offline = False
         # Whether a connection has ever succeeded, so the first connect logs as a
         # connect rather than as a recovery from the startup outage clock.
         self._ever_connected = False
-        # Last hub identity seen, so :meth:`_emit_hub_update` fires
-        # ``hub_info_callback`` only when ``dev_info``/``dev_query`` actually change
+        # Last receiver identity seen, so :meth:`_emit_receiver_update` fires
+        # ``receiver_info_callback`` only when ``dev_info``/``dev_query`` actually change
         # (the client's ``refresh_dev_info`` fires ``on_hub_update`` on change, but
         # the callback that refreshes the device-registry entry is HA-side policy).
         self._seen_dev_info: dict[str, Any] = {}
@@ -414,7 +445,7 @@ class Rtl433Coordinator(_SdrSettingsMixin, _EventProcessingMixin, _AvailabilityM
         # --- Managed-SDR desired state (restart-surviving) -------------------
         # ``_desired`` maps a registry key -> the desired value HA wants applied;
         # ``_managed`` is the subset of registry keys HA is actively managing.
-        # Both are persisted to a per-hub ``Store`` keyed by ``entry_id`` so a
+        # Both are persisted to a per-receiver ``Store`` keyed by ``entry_id`` so a
         # value change never churns the config entry, and loaded once at start.
         # All ``/cmd`` issuance is serialized inside the client (its own ``/cmd``
         # lock) so a user write and a reconnect replay can never interleave.
@@ -426,6 +457,13 @@ class Rtl433Coordinator(_SdrSettingsMixin, _EventProcessingMixin, _AvailabilityM
         # win over adopted/persisted state exactly once at setup, and never
         # re-applies after the user later changes the frequency via the control.
         self._initial_freq_seeded: bool = False
+        # The ``meta["frequencies"]`` list object left over from the previous
+        # connection. While ``meta`` still holds this very object, the server has
+        # not answered since the (re)connect (see ``_SdrSettingsMixin._hopping``).
+        self._stale_frequencies: list[int] | None = None
+        # Whether the managed settings were applied on this connection without
+        # knowing if the server hops, so that a frequency may have been left out.
+        self._sdr_incomplete: bool = False
         self._store: _SdrStore = _SdrStore(
             hass, SDR_STORE_VERSION, sdr_store_key(entry.entry_id)
         )
@@ -433,8 +471,8 @@ class Rtl433Coordinator(_SdrSettingsMixin, _EventProcessingMixin, _AvailabilityM
         # --- The transport client (owns the WS/HTTP transport) ---------------
         # The injected HA shared session means the client will NOT close it on
         # ``stop()`` (Home Assistant owns the session lifecycle). Events flow to
-        # ``_on_client_event`` (HA-side dispatch) and hub-state changes to
-        # ``_emit_hub_update``. No ``clock`` is injected: the coordinator has no
+        # ``_on_client_event`` (HA-side dispatch) and receiver-state changes to
+        # ``_emit_receiver_update``. No ``clock`` is injected: the coordinator has no
         # deterministic time source of its own, so the client defaults to
         # ``datetime.now(UTC)`` — the same wall clock ``dt_util.utcnow`` reads.
         # ``event_tz`` is HA's configured zone, so an offset-less rtl_433 ``time``
@@ -449,7 +487,7 @@ class Rtl433Coordinator(_SdrSettingsMixin, _EventProcessingMixin, _AvailabilityM
             session=async_get_clientsession(hass),
             skip_keys=self.skip_keys,
             on_event=self._on_client_event,
-            on_hub_update=self._emit_hub_update,
+            on_hub_update=self._emit_receiver_update,
             event_tz=dt_util.get_default_time_zone(),
         )
         # Callback-only delivery: see :class:`_CallbackOnlyQueue`. Private API,
@@ -457,7 +495,7 @@ class Rtl433Coordinator(_SdrSettingsMixin, _EventProcessingMixin, _AvailabilityM
         self._client._queue = _CallbackOnlyQueue()
 
         # --- Receiver noise (see :meth:`_note_noise_reading`) -----------------
-        # The client's latest raw pair, as last seen by :meth:`_emit_hub_update`;
+        # The client's latest raw pair, as last seen by :meth:`_emit_receiver_update`;
         # a callback whose pair differs from it was fired by a noise log line.
         self._noise_raw: tuple[float | None, float | None] = (None, None)
         # Both are published as the time-weighted mean of the interval: a
@@ -486,7 +524,7 @@ class Rtl433Coordinator(_SdrSettingsMixin, _EventProcessingMixin, _AvailabilityM
 
     @property
     def ws_url(self) -> str:
-        """Return the configured WebSocket URL for this hub."""
+        """Return the configured WebSocket URL for this receiver."""
         return self._client.ws_url
 
     @property
@@ -519,7 +557,7 @@ class Rtl433Coordinator(_SdrSettingsMixin, _EventProcessingMixin, _AvailabilityM
     def time_precision(self) -> TimePrecision | None:
         """Resolution of the server's event ``time`` stamps, as seen on the wire.
 
-        ``None`` until the first event frame is classified. Hub state rather than
+        ``None`` until the first event frame is classified. Receiver state rather than
         per-device: it follows the server's ``report_meta time:...`` setting, and
         the client fires ``on_hub_update`` when it changes.
         """
@@ -569,7 +607,7 @@ class Rtl433Coordinator(_SdrSettingsMixin, _EventProcessingMixin, _AvailabilityM
             return
         self._started = True
         # Stamp the outage clock before the client can connect: until the first
-        # successful connect the hub *is* disconnected, so a server that is down
+        # successful connect the receiver *is* disconnected, so a server that is down
         # at startup shows its devices unavailable rather than leaving restored
         # states looking current. The connect edge clears it, normally at once.
         self._async_note_disconnected()
@@ -613,7 +651,8 @@ class Rtl433Coordinator(_SdrSettingsMixin, _EventProcessingMixin, _AvailabilityM
         self.pending.pop(device_key, None)
         self.devices.pop(device_key, None)
         self.last_seen.pop(device_key, None)
-        self.heard.pop(device_key, None)
+        self.received.pop(device_key, None)
+        self.session.heard.pop(device_key, None)
         self.available.pop(device_key, None)
         self.device_fields.pop(device_key, None)
         self._logged_unmapped.pop(device_key, None)
@@ -658,7 +697,7 @@ class Rtl433Coordinator(_SdrSettingsMixin, _EventProcessingMixin, _AvailabilityM
             event, fields={**record.fields, **event.fields}
         )
         self.last_seen[device_key] = record.last_seen
-        self.heard[device_key] = record.last_seen
+        self.received[device_key] = record.last_seen
         self.available[device_key] = True
         # Every field seen since this candidate was first heard, not just the
         # ones in the last frame. A weather station splits its readings across
@@ -714,24 +753,24 @@ class Rtl433Coordinator(_SdrSettingsMixin, _EventProcessingMixin, _AvailabilityM
         # A deliberate stop (unload/reload) is not an outage. Closing the socket
         # above fires the client's ``on_hub_update``, so reset the gate's
         # reporting state *after* it has run: the ``_started`` guard in
-        # :meth:`_emit_hub_update` keeps that teardown edge from logging a loss.
+        # :meth:`_emit_receiver_update` keeps that teardown edge from logging a loss.
         self._disconnected_since = None
         self._devices_offline = False
         self._ever_connected = False
         LOGGER.debug("rtl_433 coordinator stopped for %s", self.log_url)
 
     # ------------------------------------------------------------------ #
-    # Client callbacks: hub-state fan-out + connect-edge policy          #
+    # Client callbacks: receiver-state fan-out + connect-edge policy          #
     # ------------------------------------------------------------------ #
-    def _emit_hub_update(self) -> None:
+    def _emit_receiver_update(self) -> None:
         """Handle the client's ``on_hub_update``: edges, identity, dispatch.
 
         Wired as the client's ``on_hub_update`` callback, so it runs on every
         connectivity change and every meta/stats/dev_info refresh. It (1) detects
         the connect/disconnect edge to anchor the backlog gate and drive the
-        managed-SDR adoption the library does not own, (2) refreshes the hub
-        device-registry identity when it changes, and (3) fans the hub update out
-        to the hub entities over the dispatcher — exactly as before.
+        managed-SDR adoption the library does not own, (2) refreshes the receiver
+        device-registry identity when it changes, and (3) fans the receiver update out
+        to the receiver entities over the dispatcher — exactly as before.
         """
         connected = self._client.connected
         raw = (self._client.noise_level, self._client.min_level)
@@ -745,12 +784,12 @@ class Rtl433Coordinator(_SdrSettingsMixin, _EventProcessingMixin, _AvailabilityM
         if noise_changed and connected and self._was_connected:
             # Fired by a noise log line: the client invokes this callback right
             # after storing a changed reading, so nothing else is new. Keep it
-            # off the hub-wide fan-out, which would re-write every hub entity
+            # off the receiver-wide fan-out, which would re-write every receiver entity
             # several times a second.
             return
         if connected and not self._was_connected:
             # (Re)connect edge: anchor the HA-side backlog gate, reopen the
-            # hub-offline gate (repainting the devices the outage had taken
+            # receiver-offline gate (repainting the devices the outage had taken
             # unavailable), and adopt/enforce the managed SDR settings. The
             # library client refreshes meta/stats/dev_info on connect but owns
             # none of the managed-SDR policy.
@@ -765,16 +804,24 @@ class Rtl433Coordinator(_SdrSettingsMixin, _EventProcessingMixin, _AvailabilityM
                 )
         elif not connected and self._was_connected:
             # Disconnect edge: stamp the outage clock, log the loss, and repaint
-            # every device behind the hub as unavailable. Skipped once stopped,
+            # every device behind the receiver as unavailable. Skipped once stopped,
             # so the socket close that ``async_stop`` itself performs is not
-            # reported as an outage of a hub that is going away.
+            # reported as an outage of a receiver that is going away.
             self._was_connected = False
             self._connection_time = None
             if self._started:
                 self._async_note_disconnected()
+        elif connected and self._sdr_incomplete and self._hopping() is not None:
+            # The server did not answer on connect, but has now.
+            self._sdr_incomplete = False
+            self.entry.async_create_background_task(
+                self.hass,
+                self._apply_managed_settings(),
+                name=f"rtl_433 sdr adopt {self.entry.entry_id}",
+            )
 
-        self._maybe_refresh_hub_identity()
-        async_dispatcher_send(self.hass, signal_hub_update(self.entry.entry_id))
+        self._maybe_refresh_receiver_identity()
+        async_dispatcher_send(self.hass, signal_receiver_update(self.entry.entry_id))
 
     # ------------------------------------------------------------------ #
     # Receiver noise: collected per log line, published on a schedule    #
@@ -816,7 +863,7 @@ class Rtl433Coordinator(_SdrSettingsMixin, _EventProcessingMixin, _AvailabilityM
         if published == (self._noise_published, self._min_level_published):
             return
         self._noise_published, self._min_level_published = published
-        async_dispatcher_send(self.hass, signal_hub_noise(self.entry.entry_id))
+        async_dispatcher_send(self.hass, signal_receiver_noise(self.entry.entry_id))
 
     def _reset_noise(self) -> None:
         """Forget every noise reading: the next connection starts afresh."""
@@ -832,18 +879,34 @@ class Rtl433Coordinator(_SdrSettingsMixin, _EventProcessingMixin, _AvailabilityM
         the transport but not this policy, so it is driven here off the connect
         edge. A best-effort ``refresh_meta`` first guarantees ``self.meta`` is
         populated for first-connect adoption — the connect-edge ``on_hub_update``
-        can fire before the client's own post-connect refresh lands. Every step is
-        best-effort and swallows its own ``/cmd`` errors, so nothing here can break
-        the event stream.
+        fires before the client's own post-connect refresh lands.
+
+        It runs on every reconnect too, and the previous ``frequencies`` are
+        marked stale first. The client keeps ``meta`` across a drop, but rtl_433
+        may have restarted with a config that hops, and a frequency sent on the old
+        answer would end that (``_SdrSettingsMixin._hopping``). They stay in
+        ``meta``, because the controls' availability and the sample-rate repair
+        read them there and would treat a hopping server as a single-frequency one
+        until the refresh lands. If the server does not answer, the settings are
+        applied again on the first later refresh that it does answer
+        (:meth:`_emit_receiver_update`), because the frequency was left out.
         """
         if not self.manage_settings:
             return
-        # The library client runs its own post-connect ``refresh_meta``; only
-        # fetch here when ``meta`` is still empty (first connect, before that
-        # refresh lands) so adoption has data. Avoids a duplicate ``/cmd`` GET on
-        # every reconnect.
-        if not self._client.meta:
-            await self._client.refresh_meta()
+        # This connect applies the settings itself. The refresh below reports an
+        # update, which would otherwise apply them a second time alongside it.
+        self._sdr_incomplete = False
+        self._stale_frequencies = self._client.meta.get("frequencies")
+        await self._client.refresh_meta()
+        self._sdr_incomplete = self._hopping() is None
+        await self._apply_managed_settings()
+
+    async def _apply_managed_settings(self) -> None:
+        """Adopt and enforce the managed settings, from the current ``meta``.
+
+        Every step is best-effort and swallows its own ``/cmd`` errors, so nothing
+        here can break the event stream.
+        """
         try:
             await self._seed_desired_on_first_connect()
             await self._enforce_all()
@@ -852,12 +915,12 @@ class Rtl433Coordinator(_SdrSettingsMixin, _EventProcessingMixin, _AvailabilityM
                 "rtl_433 SDR adopt/enforce failed for %s: %s", self.log_url, err
             )
 
-    def _maybe_refresh_hub_identity(self) -> None:
-        """Refresh the hub device-registry entry when the SDR identity changes.
+    def _maybe_refresh_receiver_identity(self) -> None:
+        """Refresh the receiver device-registry entry when the SDR identity changes.
 
         The client learns ``dev_info``/``dev_query`` on each (re)connect and fires
-        ``on_hub_update`` when they change, but mapping the identity onto the hub
-        device registry entry is HA-side policy. Fire ``hub_info_callback`` only on
+        ``on_hub_update`` when they change, but mapping the identity onto the receiver
+        device registry entry is HA-side policy. Fire ``receiver_info_callback`` only on
         an actual change (the client only ever advances these to non-empty values),
         guarded so a registry hiccup can never break the connection.
         """
@@ -867,11 +930,11 @@ class Rtl433Coordinator(_SdrSettingsMixin, _EventProcessingMixin, _AvailabilityM
             return
         self._seen_dev_info = info
         self._seen_dev_query = query
-        if self.hub_info_callback is not None:
+        if self.receiver_info_callback is not None:
             try:
-                self.hub_info_callback()
+                self.receiver_info_callback()
             except Exception as err:  # noqa: BLE001 - never kill the loop
-                LOGGER.debug("rtl_433 hub_info_callback failed: %s", err)
+                LOGGER.debug("rtl_433 receiver_info_callback failed: %s", err)
 
     @callback
     def emit_pending_update(self) -> None:
@@ -1006,7 +1069,7 @@ class Rtl433Coordinator(_SdrSettingsMixin, _EventProcessingMixin, _AvailabilityM
         """Re-fetch the SDR/meta configuration via the client into ``self.meta``.
 
         Delegates to the client's ``refresh_meta`` (which fires ``on_hub_update``
-        when the values change, repainting the hub entities). Used by the SDR
+        when the values change, repainting the receiver entities). Used by the SDR
         write path to reconcile ``self.meta`` after a setter send.
         """
         await self._client.refresh_meta()

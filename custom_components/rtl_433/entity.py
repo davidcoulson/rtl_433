@@ -1,14 +1,14 @@
-"""Shared base entity and hub-wide platform-setup helper for the integration.
+"""Shared base entity and receiver-wide platform-setup helper for the integration.
 
 Every ``sensor``/``binary_sensor`` entity created for a device nested under the
-hub config entry derives from :class:`Rtl433Entity`. The base centralizes the
+receiver config entry derives from :class:`Rtl433Entity`. The base centralizes the
 four concerns the platforms would otherwise duplicate:
 
 * **Device registry** — a single :class:`DeviceInfo` keyed by
-  ``{hub_entry_id}:{device_key}`` and linked to the hub device via
-  ``via_device_id`` so every device groups under its hub.
+  ``{receiver_entry_id}:{device_key}`` and linked to the receiver device via
+  ``via_device_id`` so every device groups under its receiver.
 * **Dispatcher subscription** — each entity subscribes to the per-device signal
-  ``signal_device_update(hub_entry_id, device_key)`` that the coordinator fans a
+  ``signal_device_update(receiver_entry_id, device_key)`` that the coordinator fans a
   :class:`~pyrtl_433.normalizer.NormalizedEvent` out on, and
   unsubscribes in ``async_will_remove_from_hass``.
 * **Availability** — computed from the coordinator's ``last_seen`` timestamp
@@ -18,9 +18,9 @@ four concerns the platforms would otherwise duplicate:
 * **State restoration** — via :class:`RestoreEntity`; the field-specific
   subclasses pull the last state in their own ``async_added_to_hass``.
 
-The module also hosts :func:`async_setup_hub_platform`, the shared
+The module also hosts :func:`async_setup_receiver_platform`, the shared
 ``async_setup_entry`` body used by both the ``sensor`` and ``binary_sensor``
-platforms. It runs once on the single hub config entry and: creates entities for
+platforms. It runs once on the single receiver config entry and: creates entities for
 every device recorded in ``entry.data[CONF_DEVICES]`` (unioned with the fields
 the coordinator already knows), subscribes to ``signal_new_device`` to add a new
 device's entities at runtime (the ``dynamic-devices`` Quality Scale rule),
@@ -33,7 +33,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 import dataclasses
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from pyrtl_433.library import FieldDescriptor, Registry, lookup
@@ -41,11 +41,12 @@ from pyrtl_433.naming import display_name, identity_suffix
 
 from homeassistant.components.sensor import SensorStateClass
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity import DeviceInfo, Entity, EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.util import dt as dt_util
 
@@ -65,9 +66,9 @@ from .const import (
     DOMAIN,
     MANUFACTURER,
     signal_device_update,
-    signal_hub_availability,
-    signal_hub_update,
     signal_new_device,
+    signal_receiver_availability,
+    signal_receiver_update,
 )
 from .sdr_settings import SDR_SETTINGS
 
@@ -76,6 +77,28 @@ if TYPE_CHECKING:
 
     from .coordinator import Rtl433Coordinator
     from .sdr_settings import SdrSetting
+
+
+# Seconds a replayed value waits before it is written, so a reconnect backlog
+# burst is recorded once (see ``Rtl433Entity._handle_dispatch``).
+REPLAY_WRITE_DELAY = 1.0
+
+# Key under which a field entity persists the server timestamp of its value in
+# its restore data (see ``Rtl433Entity._value_time``).
+RESTORE_EVENT_TIME = "event_time"
+
+
+def restored_event_time(stored: dict[str, Any]) -> datetime | None:
+    """Return the value timestamp persisted in restore data, or ``None``."""
+    raw = stored.get(RESTORE_EVENT_TIME)
+    if not isinstance(raw, str):
+        return None
+    return dt_util.parse_datetime(raw)
+
+
+def stored_event_time(value_time: datetime | None) -> str | None:
+    """Return ``value_time`` in the form restore data persists it."""
+    return value_time.isoformat() if value_time is not None else None
 
 
 def _resolve_entity_category(value: str | None) -> EntityCategory | None:
@@ -131,20 +154,22 @@ class Rtl433Entity(RestoreEntity):
     def __init__(
         self,
         coordinator: Rtl433Coordinator,
-        hub_entry_id: str,
+        receiver_entry_id: str,
         device_key: str,
         model: str,
         descriptor: FieldDescriptor,
     ) -> None:
         """Initialize identity, device info, and entity description fields."""
         self._coordinator = coordinator
-        self._hub_entry_id = hub_entry_id
+        self._receiver_entry_id = receiver_entry_id
         self._device_key = device_key
         self._descriptor = descriptor
 
-        # Instance-scoped unique_id: scoping by the parent hub entry id means two
-        # hubs observing the same model+id never collide.
-        self._attr_unique_id = f"{hub_entry_id}:{device_key}:{descriptor.object_suffix}"
+        # Instance-scoped unique_id: scoping by the parent receiver entry id means two
+        # receivers observing the same model+id never collide.
+        self._attr_unique_id = (
+            f"{receiver_entry_id}:{device_key}:{descriptor.object_suffix}"
+        )
 
         # Per-field entity metadata common to both platforms. ``_attr_name`` is a
         # device-relative name because ``_attr_has_entity_name`` is set. A
@@ -162,52 +187,77 @@ class Rtl433Entity(RestoreEntity):
 
         device_name = display_name(model, device_key)
         self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, f"{hub_entry_id}:{device_key}")},
+            identifiers={(DOMAIN, f"{receiver_entry_id}:{device_key}")},
             name=device_name,
             model=model or None,
             serial_number=identity_suffix(model, device_key),
             manufacturer=MANUFACTURER,
-            # The hub device is registered by ``async_setup_entry`` before any
+            # The receiver device is registered by ``async_setup_entry`` before any
             # platform is forwarded, so the lookup always resolves; ``via_device``
             # (the identifier tuple) is deprecated and gone from ``DeviceInfo``.
             via_device_id=dr.async_get_device_id_by_identifier(
                 coordinator.hass,
-                (DOMAIN, hub_entry_id),
-                config_entry_id=hub_entry_id,
+                (DOMAIN, receiver_entry_id),
+                config_entry_id=receiver_entry_id,
             ),
         )
 
         self._unsub_dispatcher: Callable[[], None] | None = None
-        self._unsub_hub_availability: Callable[[], None] | None = None
+        self._unsub_receiver_availability: Callable[[], None] | None = None
+
+        # Server ``event_time`` of the frame behind the current value, persisted
+        # in the subclasses' restore data (see ``_replay_is_newer``). ``None``
+        # means unknown: no value yet, restore data that predates it, or a
+        # server that sends no timestamps.
+        self._value_time: datetime | None = None
+        # True once a frame received in this process confirmed the value: a live
+        # transmission, or a replay at least as new as what restore held and
+        # still within the silence timeout. A value that exists only because it
+        # was restored may be older than the last one recorded (Home Assistant
+        # dumps restore state every 15 minutes and skips that dump on a hard
+        # reboot), so a measurement stays unavailable until this flips rather
+        # than being written into the Recorder at the reconnect clock.
+        self._heard_this_session = False
+        self._unsub_replay_write: CALLBACK_TYPE | None = None
 
     # ------------------------------------------------------------------ #
     # Availability                                                       #
     # ------------------------------------------------------------------ #
     @property
     def available(self) -> bool:
-        """Return whether the hub is connected and the device seen within its timeout.
+        """Return whether the receiver is connected and the device seen within its timeout.
 
         Two gates, both owned by the coordinator (see ``coordinator/_watchdog.py``):
 
-        * **Hub connection.** ``hub_available`` is ``False`` the moment the
-          hub's WebSocket drops — no grace window. The integration is then
+        * **Receiver connection.** ``receiver_available`` is ``False`` the moment the
+          receiver's WebSocket drops — no grace window. The integration is then
           hearing nothing at all, so no device's cached state means anything and
-          every entity behind the hub reads unavailable — including never-expire
+          every entity behind the receiver reads unavailable — including never-expire
           devices, whose exemption is from *silence*, not from the transport
           being gone.
         * **Per-device silence.** Mirrors the coordinator's watchdog logic but
           evaluated lazily so the value is correct between watchdog ticks too. On
           startup the entity baselines ``last_seen`` to "now" (see
-          :meth:`async_added_to_hass`), so a restored entity reads available until
-          the timeout elapses. A timeout of ``0`` is never-expire: once the device
-          has been seen at least once it stays available indefinitely (still
-          unavailable when never seen).
+          :meth:`async_added_to_hass`), so a restored never-expire device reads
+          available until it is heard again. A timeout of ``0`` is never-expire:
+          once the device has been seen at least once it stays available
+          indefinitely (still unavailable when never seen).
+        * **This session.** A measurement sensor with a finite timeout also
+          requires a frame received in this process (see
+          :meth:`_requires_session_frame`). The startup baseline would otherwise
+          make a restored temperature look current for the whole timeout, and
+          the receiver-availability repaint would record that old number with a
+          new timestamp. Never-expire devices are exempt: their restored state
+          is the state, not a stale sample of a fast series. Event and binary
+          sensors are exempt too: a contact's restored open/closed *is* the
+          state, and an event entity that started ``unavailable`` would swallow
+          the first real press (device triggers ignore that transition).
 
         Routes through the coordinator's ``_effective_timeout`` so the
         device-class-aware resolution (and never-expire) is identical to the
         watchdog's.
         """
-        if not self._coordinator.hub_available:
+        if not self._coordinator.receiver_available:
             return False
         last_seen = self._coordinator.last_seen.get(self._device_key)
         if last_seen is None:
@@ -215,7 +265,18 @@ class Rtl433Entity(RestoreEntity):
         timeout = self._coordinator._effective_timeout(self._device_key)
         if timeout == AVAILABILITY_TIMEOUT_NEVER:
             return True
+        if self._requires_session_frame() and not self._heard_this_session:
+            return False
         return (dt_util.utcnow() - last_seen) <= timedelta(seconds=timeout)
+
+    def _requires_session_frame(self) -> bool:
+        """Whether a finite timeout also requires a frame from this process.
+
+        Measurement sensors override this. Everyone else keeps the restored
+        state visible: an event entity must start available so the first press
+        is not dropped, and a binary sensor's restored value is the state.
+        """
+        return False
 
     # ------------------------------------------------------------------ #
     # Lifecycle                                                          #
@@ -229,36 +290,54 @@ class Rtl433Entity(RestoreEntity):
         # baseline it to now so the restored state shows until the timeout
         # elapses instead of reading unavailable immediately. A real event
         # overwrites this with its true timestamp.
-        if self._device_key not in self._coordinator.last_seen:
-            self._coordinator.last_seen[self._device_key] = dt_util.utcnow()
-            self._coordinator.available[self._device_key] = True
+        # After a reload the time from before it is kept, so a device that had
+        # already gone silent does not get a fresh timeout.
+        self._coordinator.last_seen.setdefault(self._device_key, dt_util.utcnow())
+        self._coordinator.available.setdefault(self._device_key, True)
 
         # Let the subclass re-apply its restored value (if any).
         await self._async_restore_state()
+        # On a reload that value is the one the entity just held, not a snapshot
+        # that may predate it, so it stays confirmed if it was before.
+        if self._descriptor.object_suffix in self._coordinator.session.heard.get(
+            self._device_key, ()
+        ):
+            self._heard_this_session = True
+
+        # The server's reconnect backlog usually arrives before the platforms
+        # are set up, so the coordinator's cached frame for this device may be a
+        # replay that is newer than the value just restored -- a door that
+        # opened while Home Assistant was restarting. Adopt it now. Home
+        # Assistant writes the first state when this method returns, so do not
+        # schedule a second write.
+        cached = self._coordinator.devices.get(self._device_key)
+        if cached is not None and cached.is_replay:
+            self._adopt_replay(cached, schedule_write=False)
 
         self._unsub_dispatcher = async_dispatcher_connect(
             self.hass,
-            signal_device_update(self._hub_entry_id, self._device_key),
+            signal_device_update(self._receiver_entry_id, self._device_key),
             self._handle_dispatch,
         )
-        # The hub-connection gate flips for every device at once and is not tied
-        # to any device's event stream, so it gets its own hub-wide signal. It
+        # The receiver-connection gate flips for every device at once and is not tied
+        # to any device's event stream, so it gets its own receiver-wide signal. It
         # fires only on a connection edge, so this subscription costs one state
         # write per entity per outage.
-        self._unsub_hub_availability = async_dispatcher_connect(
+        self._unsub_receiver_availability = async_dispatcher_connect(
             self.hass,
-            signal_hub_availability(self._hub_entry_id),
-            self._handle_hub_availability,
+            signal_receiver_availability(self._receiver_entry_id),
+            self._handle_receiver_availability,
         )
 
     async def async_will_remove_from_hass(self) -> None:
-        """Tear down the dispatcher subscriptions."""
+        """Tear down the dispatcher subscriptions and any pending replay write."""
+        self._cancel_replay_write()
         if self._unsub_dispatcher is not None:
             self._unsub_dispatcher()
             self._unsub_dispatcher = None
-        if self._unsub_hub_availability is not None:
-            self._unsub_hub_availability()
-            self._unsub_hub_availability = None
+        if self._unsub_receiver_availability is not None:
+            self._unsub_receiver_availability()
+            self._unsub_receiver_availability = None
 
     # ------------------------------------------------------------------ #
     # Update handling                                                    #
@@ -267,27 +346,158 @@ class Rtl433Entity(RestoreEntity):
     def _handle_dispatch(self, event: NormalizedEvent) -> None:
         """Handle a dispatched event for this device.
 
-        Two cases drive a state write:
-        * the event carries this entity's field -> update the value, and
-        * the event is a watchdog re-dispatch with the field absent -> the value
-          stays put but availability may have flipped.
-        In both cases ``async_write_ha_state`` re-reads ``available``.
+        Three classes of dispatch, in order:
 
-        A replayed / stale frame (``event.is_replay``) still applies its value and
-        writes state here so sensors seed their latest reading from the reconnect
-        replay; only ``Rtl433Event`` honors the flag (to not re-fire automations).
+        * ``is_repaint`` -- the availability watchdog re-sent the device's
+          *cached* last frame only so entities re-read ``available``. Its value
+          is not news: re-applying it could overwrite a newer restored value and
+          would re-arm a binary sensor's ``clear_delay`` timer. Only re-write.
+        * ``is_replay`` -- the server's reconnect backlog: frames already
+          delivered, frames sent while Home Assistant was not listening, and
+          frames from before this connection. Only the middle kind is news, and
+          the timestamp is what tells them apart, so a frame is adopted only
+          when it is at least as new as the value the entity holds (see
+          :meth:`_replay_is_newer`). The write is deferred so a burst of backlog
+          frames is recorded once, as its newest value, rather than as a run of
+          historical readings all stamped "now".
+        * live -- apply the field when the frame carries it, then write (a
+          field-less live frame still writes so ``available`` is re-read).
         """
+        if event.is_repaint:
+            self.async_write_ha_state()
+            return
+        if event.is_replay:
+            self._adopt_replay(event)
+            return
         if self._descriptor.field_key in event.fields:
-            self._apply_value(event.fields[self._descriptor.field_key])
+            self._adopt_frame(event)
+            self._mark_heard()
+        # A live write supersedes a replayed value still waiting to be written.
+        self._cancel_replay_write()
+        self.async_write_ha_state()
+
+    def _adopt_replay(
+        self, event: NormalizedEvent, *, schedule_write: bool = True
+    ) -> None:
+        """Adopt a replay that is at least as new as the held value.
+
+        The server replays in order, so a frame as new as the held value that
+        nothing newer follows is the server's latest reading: it confirms a
+        restored value even when the number is the same. A reading older than
+        the silence timeout confirms nothing, because the device would be
+        unavailable by now had Home Assistant kept running. Its value is still
+        adopted, for comparison with later frames.
+
+        Written when the value changed or was just confirmed. Anything else is
+        the already-delivered tail of the backlog, and writing it would add a
+        row on every reconnect for a ``force_update`` sensor.
+        """
+        if not self._replay_is_newer(event):
+            return
+        before = self._current_value()
+        was_heard = self._heard_this_session
+        self._adopt_frame(event)
+        if self._within_silence_timeout(event.event_time):
+            self._mark_heard()
+        confirmed = self._heard_this_session and not was_heard
+        if schedule_write and (confirmed or self._current_value() != before):
+            self._schedule_replay_write()
+
+    def _mark_heard(self) -> None:
+        """Record, for this entity and any reload of it, that its value is confirmed."""
+        self._heard_this_session = True
+        self._coordinator.session.heard.setdefault(self._device_key, set()).add(
+            self._descriptor.object_suffix
+        )
+
+    def _within_silence_timeout(self, when: datetime | None) -> bool:
+        """Whether a reading sent at ``when`` is recent enough to be current."""
+        timeout = self._coordinator._effective_timeout(self._device_key)
+        if timeout == AVAILABILITY_TIMEOUT_NEVER:
+            return True
+        return when is not None and dt_util.utcnow() - when <= timedelta(
+            seconds=timeout
+        )
+
+    def _replay_is_newer(self, event: NormalizedEvent) -> bool:
+        """Whether a replayed frame should replace the entity's value.
+
+        Server time is compared with server time, so clock skew between the
+        server and Home Assistant does not matter. An *equal* timestamp is
+        accepted so a reload that changed the field's transform (a utility-meter
+        calibration) re-applies it to the frame behind a restored value. A frame
+        with no timestamp is never adopted (the library classifies those live).
+        """
+        if not self._accepts_replay():
+            return False
+        if self._descriptor.field_key not in event.fields:
+            return False
+        if event.event_time is None:
+            return False
+        return self._value_time is None or event.event_time >= self._value_time
+
+    def _adopt_frame(self, event: NormalizedEvent) -> None:
+        """Apply the frame's value for this field and remember when it was sent."""
+        self._apply_value(event.fields[self._descriptor.field_key])
+        self._value_time = event.event_time
+
+    def _seed_from_coordinator(self) -> None:
+        """Seed the value from the coordinator's cached *live* frame, if any.
+
+        Called at the end of the field subclasses' ``__init__``; it covers a
+        device that transmitted before its entity existed. A replayed cached
+        frame is left to :meth:`async_added_to_hass`, which first restores the
+        previous value so the two can be compared.
+        """
+        cached = self._coordinator.devices.get(self._device_key)
+        if (
+            cached is not None
+            and not cached.is_replay
+            and self._descriptor.field_key in cached.fields
+        ):
+            self._adopt_frame(cached)
+            self._mark_heard()
+
+    def _schedule_replay_write(self) -> None:
+        """Write state once the backlog burst has settled.
+
+        Not re-armed while pending, so a steady stream of replayed frames is
+        still written at most :data:`REPLAY_WRITE_DELAY` after the first.
+        A backlog that arrives slower than that delay can therefore record an
+        intermediate frame, and the coordinator cache keeps the last frame
+        received rather than the one with the greatest ``event_time``. Both are
+        follow-ups; neither is what publishes a stale restore on reconnect.
+        """
+        if self._unsub_replay_write is None:
+            self._unsub_replay_write = async_call_later(
+                self.hass, REPLAY_WRITE_DELAY, self._write_replayed_value
+            )
+
+    def _cancel_replay_write(self) -> None:
+        """Drop a pending deferred replay write, if any."""
+        if self._unsub_replay_write is not None:
+            self._unsub_replay_write()
+            self._unsub_replay_write = None
+
+    @callback
+    def _write_replayed_value(self, _now: datetime) -> None:
+        """Write the newest replayed value (deferred; see ``_handle_dispatch``)."""
+        self._unsub_replay_write = None
         self.async_write_ha_state()
 
     @callback
-    def _handle_hub_availability(self) -> None:
-        """Repaint when the hub-connection availability gate flips.
+    def _handle_receiver_availability(self) -> None:
+        """Repaint when the receiver-connection availability gate flips.
 
         Values are untouched — only ``available`` changed — so this just re-reads
         the entity state. The Last-seen sensor, the one device entity that
         overrides ``available``, is repainted by the same signal.
+
+        The write is not skipped on the recovery edge. Suppressing it would hide
+        a same-session value after a socket blip, and would not stop the
+        framework's first write or a watchdog repaint from publishing a restored
+        number. Periodic sensors stay unavailable until :attr:`_heard_this_session`
+        so this write records ``unavailable`` rather than the restored measurement.
         """
         self.async_write_ha_state()
 
@@ -302,17 +512,37 @@ class Rtl433Entity(RestoreEntity):
         """Re-apply the last known state on startup. Overridden."""
         raise NotImplementedError
 
+    def _current_value(self) -> Any:
+        """Return the current value, to tell whether a replay changed it.
 
-class Rtl433HubEntity(Entity):
-    """Base for statically-registered entities on the hub device itself.
+        Overridden by every entity that takes the base replay path; the event
+        and Last seen entities replace ``_handle_dispatch`` and never reach it.
+        """
+        raise NotImplementedError
+
+    def _accepts_replay(self) -> bool:
+        """Whether a replayed frame may set this entity's value."""
+        return True
+
+    def note_creating_frame(self, event: NormalizedEvent) -> None:
+        """Hear about the frame whose new field created this entity.
+
+        Called before the entity is added. A no-op here: measurement entities
+        already seed their value from the coordinator's cached frame, which is
+        this one. The event platform overrides it, because a press has to fire.
+        """
+
+
+class Rtl433ReceiverEntity(Entity):
+    """Base for statically-registered entities on the receiver device itself.
 
     Unlike :class:`Rtl433Entity` (one per device field, availability gated by the
-    per-device timeout), hub entities are one-per-hub, attach to the hub device,
-    and re-read the coordinator's hub state on every ``signal_hub_update``.
+    per-device timeout), receiver entities are one-per-receiver, attach to the receiver device,
+    and re-read the coordinator's receiver state on every ``signal_receiver_update``.
 
-    They also subscribe to ``signal_hub_availability``, which fires only when the
-    hub-connection gate flips (see ``coordinator/_watchdog.py``), so a
-    connection-gated hub entity repaints on exactly the edge where its
+    They also subscribe to ``signal_receiver_availability``, which fires only when the
+    receiver-connection gate flips (see ``coordinator/_watchdog.py``), so a
+    connection-gated receiver entity repaints on exactly the edge where its
     ``available`` changes. Subclasses that do not read the gate (the connectivity
     sensor, the SDR controls) simply re-write an unchanged state on that edge.
     """
@@ -320,60 +550,60 @@ class Rtl433HubEntity(Entity):
     _attr_has_entity_name = True
     _attr_should_poll = False
 
-    def __init__(self, coordinator: Rtl433Coordinator, hub_entry_id: str) -> None:
-        """Attach to the hub device and remember the coordinator."""
+    def __init__(self, coordinator: Rtl433Coordinator, receiver_entry_id: str) -> None:
+        """Attach to the receiver device and remember the coordinator."""
         self._coordinator = coordinator
-        self._hub_entry_id = hub_entry_id
+        self._receiver_entry_id = receiver_entry_id
         self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, hub_entry_id)},
+            identifiers={(DOMAIN, receiver_entry_id)},
         )
-        self._unsub_hub: Callable[[], None] | None = None
-        self._unsub_hub_availability: Callable[[], None] | None = None
+        self._unsub_receiver: Callable[[], None] | None = None
+        self._unsub_receiver_availability: Callable[[], None] | None = None
 
     async def async_added_to_hass(self) -> None:
-        """Subscribe to the hub-update and availability-gate signals."""
+        """Subscribe to the receiver-update and availability-gate signals."""
         await super().async_added_to_hass()
-        self._unsub_hub = async_dispatcher_connect(
+        self._unsub_receiver = async_dispatcher_connect(
             self.hass,
-            signal_hub_update(self._hub_entry_id),
-            self._handle_hub_update,
+            signal_receiver_update(self._receiver_entry_id),
+            self._handle_receiver_update,
         )
-        self._unsub_hub_availability = async_dispatcher_connect(
+        self._unsub_receiver_availability = async_dispatcher_connect(
             self.hass,
-            signal_hub_availability(self._hub_entry_id),
-            self._handle_hub_update,
+            signal_receiver_availability(self._receiver_entry_id),
+            self._handle_receiver_update,
         )
 
     async def async_will_remove_from_hass(self) -> None:
-        """Tear down both hub subscriptions."""
-        if self._unsub_hub is not None:
-            self._unsub_hub()
-            self._unsub_hub = None
-        if self._unsub_hub_availability is not None:
-            self._unsub_hub_availability()
-            self._unsub_hub_availability = None
+        """Tear down both receiver subscriptions."""
+        if self._unsub_receiver is not None:
+            self._unsub_receiver()
+            self._unsub_receiver = None
+        if self._unsub_receiver_availability is not None:
+            self._unsub_receiver_availability()
+            self._unsub_receiver_availability = None
 
     @callback
-    def _handle_hub_update(self) -> None:
-        """Re-read hub state and write the entity state."""
+    def _handle_receiver_update(self) -> None:
+        """Re-read receiver state and write the entity state."""
         self.async_write_ha_state()
 
 
-class Rtl433HubControl(Rtl433HubEntity):
-    """Shared base for the managed SDR control entities on the hub device.
+class Rtl433ReceiverControl(Rtl433ReceiverEntity):
+    """Shared base for the managed SDR control entities on the receiver device.
 
     The ``number`` / ``select`` / ``switch`` control platforms each subclass this
     (alongside the matching HA entity mixin) so the four concerns common to every
-    control live in one place: attachment to the hub device (inherited from
-    :class:`Rtl433HubEntity`), the :data:`EntityCategory.CONFIG` category, the
-    stable unique_id ``f"{hub_entry_id}:hub:{object_suffix}"``, and the
+    control live in one place: attachment to the receiver device (inherited from
+    :class:`Rtl433ReceiverEntity`), the :data:`EntityCategory.CONFIG` category, the
+    stable unique_id ``f"{receiver_entry_id}:hub:{object_suffix}"``, and the
     device-relative entity name — all sourced from the field's
     :class:`~custom_components.rtl_433.sdr_settings.SdrSetting`.
 
-    Read-back/repaint is inherited too: :class:`Rtl433HubEntity` subscribes to
-    ``signal_hub_update`` and its ``_handle_hub_update`` calls
+    Read-back/repaint is inherited too: :class:`Rtl433ReceiverEntity` subscribes to
+    ``signal_receiver_update`` and its ``_handle_receiver_update`` calls
     ``async_write_ha_state``, so after a write the coordinator's post-read-back
-    ``signal_hub_update`` repaints the control with the server's actual value.
+    ``signal_receiver_update`` repaints the control with the server's actual value.
     """
 
     _attr_entity_category = EntityCategory.CONFIG
@@ -381,37 +611,37 @@ class Rtl433HubControl(Rtl433HubEntity):
     def __init__(
         self,
         coordinator: Rtl433Coordinator,
-        hub_entry_id: str,
+        receiver_entry_id: str,
         setting: SdrSetting,
     ) -> None:
-        """Attach to the hub device and adopt the setting's identity/name."""
-        super().__init__(coordinator, hub_entry_id)
+        """Attach to the receiver device and adopt the setting's identity/name."""
+        super().__init__(coordinator, receiver_entry_id)
         self._setting = setting
-        self._attr_unique_id = f"{hub_entry_id}:hub:{setting.object_suffix}"
+        self._attr_unique_id = f"{receiver_entry_id}:hub:{setting.object_suffix}"
         self._attr_name = setting.name
 
     @property
     def available(self) -> bool:
         """Apply the setting's runtime availability gate to the current meta.
 
-        Re-evaluated on every ``signal_hub_update`` (inherited repaint), so a
+        Re-evaluated on every ``signal_receiver_update`` (inherited repaint), so a
         control like ``hop_interval`` / ``center_frequency`` appears or hides as
         the server's frequency configuration changes. Defaults to available.
         """
         return self._setting.available(self._coordinator.meta)
 
 
-async def async_setup_hub_controls(
+async def async_setup_receiver_controls(
     hass: HomeAssistant,
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
     platform: str,
-    control_cls: Callable[[Rtl433Coordinator, str, SdrSetting], Rtl433HubControl],
+    control_cls: Callable[[Rtl433Coordinator, str, SdrSetting], Rtl433ReceiverControl],
 ) -> None:
-    """Register the hub's managed controls for one control platform.
+    """Register the receiver's managed controls for one control platform.
 
     Shared by the ``number`` / ``select`` / ``switch`` platforms, which differ
-    only in their entity class. When the hub's ``manage_settings`` toggle is off
+    only in their entity class. When the receiver's ``manage_settings`` toggle is off
     it creates **no** entities and returns immediately; when management is on it
     statically registers one ``control_cls`` per :data:`SDR_SETTINGS` entry whose
     ``platform`` matches and whose capability gate is satisfied.
@@ -487,7 +717,7 @@ async def async_upsert_event_types(
     field_key: str,
     types: Iterable[str],
 ) -> None:
-    """Union observed event types into the hub devices map, stored sorted.
+    """Union observed event types into the receiver devices map, stored sorted.
 
     Writes ``entry.data[CONF_DEVICES][device_key][DEVICE_EVENT_TYPES][field_key]``
     only when the stored set for that field actually grows (a no-op otherwise),
@@ -511,9 +741,9 @@ async def async_upsert_event_types(
 
 
 # --------------------------------------------------------------------------- #
-# Hub-wide platform setup (sensor + binary_sensor use the same flow).          #
+# Receiver-wide platform setup (sensor + binary_sensor use the same flow).          #
 # --------------------------------------------------------------------------- #
-async def async_setup_hub_platform(
+async def async_setup_receiver_platform(
     hass: HomeAssistant,
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
@@ -522,9 +752,9 @@ async def async_setup_hub_platform(
     per_device_factory: Callable[[Rtl433Coordinator, str, str, str], Rtl433Entity]
     | None = None,
 ) -> None:
-    """Set up one entity platform for every device nested under the hub entry.
+    """Set up one entity platform for every device nested under the receiver entry.
 
-    Runs once on the single hub config entry. It:
+    Runs once on the single receiver config entry. It:
 
     1. creates entities for every device in ``entry.data[CONF_DEVICES]`` (unioned
        with the fields the coordinator already knows for that device);
@@ -550,8 +780,8 @@ async def async_setup_hub_platform(
     """
     coordinator: Rtl433Coordinator = hass.data[DOMAIN][entry.entry_id]
 
-    # Use the per-entry merged registry (shipped library + this hub's user
-    # overrides) that the hub built at setup and cached, so descriptor lookups
+    # Use the per-entry merged registry (shipped library + this receiver's user
+    # overrides) that the receiver built at setup and cached, so descriptor lookups
     # never re-read the YAML files on the event loop.
     registry: Registry | None = (
         hass.data[DOMAIN]
@@ -572,7 +802,7 @@ async def async_setup_hub_platform(
     def _calibration_for(device_key: str) -> dict[str, Any] | None:
         """Return the validated per-device calibration record, or ``None``.
 
-        Read from the hub's per-device record on every build so a reload picks up
+        Read from the receiver's per-device record on every build so a reload picks up
         a freshly-written calibration; ``None`` (no/none calibration) leaves the
         consumption field on its library descriptor.
         """
@@ -651,6 +881,10 @@ async def async_setup_hub_platform(
             new_entities = _build(device_key, model, incoming)
             if not new_entities:
                 return
+            # The dispatcher iterates over a copy of its listeners, so an entity
+            # created here never receives the frame that created it.
+            for entity in new_entities:
+                entity.note_creating_frame(event)
             async_add_entities(new_entities)
             # New entities for this platform means at least one previously unseen
             # mapped field; persist the mapped subset (``async_upsert_device``
